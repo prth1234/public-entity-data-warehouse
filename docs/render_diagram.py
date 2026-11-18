@@ -72,7 +72,13 @@ def main() -> None:
     f_t = load_font(20, bold=False)
     f_sm = load_font(18, bold=False)
 
-
+    draw.text((70, 42), "Public Entity Data Sourcing & Enrichment Architecture", fill=TEXT_DARK, font=f_h1)
+    draw.text(
+        (70, 98),
+        "Open-Upstream Prototype (Vendor APIs Not Called; Sales/Approval-Gated)  |  Verified DuckDB Counts (2026-11-18)",
+        fill=TEXT_MUTED,
+        font=f_sub,
+    )
 
     # Card coordinates
     y_top, y_bot = 160, 820
