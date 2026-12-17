@@ -60,6 +60,21 @@ CREATE TABLE IF NOT EXISTS warehouse.dim_company (
     source_version VARCHAR NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS warehouse.dim_llp (
+    llpin VARCHAR PRIMARY KEY,
+    llp_name VARCHAR,
+    llp_status VARCHAR,
+    roc_code VARCHAR,
+    registration_date VARCHAR,
+    registered_address VARCHAR,
+    state_name VARCHAR,
+    gst_state_code VARCHAR,
+    pincode VARCHAR,
+    source VARCHAR NOT NULL,
+    ingested_at VARCHAR NOT NULL,
+    source_version VARCHAR NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS warehouse.dim_gstin (
     gstin VARCHAR PRIMARY KEY,
     gst_state_code VARCHAR NOT NULL,
@@ -97,6 +112,20 @@ CREATE TABLE IF NOT EXISTS warehouse.dim_lei (
     source VARCHAR NOT NULL,
     ingested_at VARCHAR NOT NULL,
     source_version VARCHAR NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS warehouse.bridge_lei_identifier (
+    lei VARCHAR NOT NULL,
+    identifier_type VARCHAR NOT NULL CHECK (identifier_type IN ('PAN', 'GSTIN')),
+    identifier_value VARCHAR NOT NULL,
+    extraction_method VARCHAR NOT NULL,
+    source_field VARCHAR NOT NULL,
+    registration_authority_id VARCHAR,
+    gstin_checksum_valid BOOLEAN,
+    source VARCHAR NOT NULL,
+    ingested_at VARCHAR NOT NULL,
+    source_version VARCHAR NOT NULL,
+    PRIMARY KEY (lei, identifier_type, identifier_value, extraction_method)
 );
 
 CREATE TABLE IF NOT EXISTS warehouse.dim_pincode (

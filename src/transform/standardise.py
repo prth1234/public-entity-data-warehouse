@@ -11,7 +11,7 @@ from typing import Any
 import pandas as pd
 
 from src.validate.schema_drift import check_schema_drift
-from src.validate.validators import IFSC_RE, parse_cin, parse_gstin
+from src.validate.validators import GSTIN_RE, IFSC_RE, LLPIN_RE, PAN_RE, parse_cin, parse_gstin
 
 PINCODE_RE = re.compile(r"\b([1-8][0-9]{5})\b")
 MULTI_SPACE_RE = re.compile(r"\s+")
@@ -208,7 +208,17 @@ def transform_ifsc(raw_dir: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
 
 
 def transform_mca(raw_dir: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Clean, parse CIN components, normalise, and deduplicate MCA Company Master records."""
+    """Return the company-only MCA transform for existing callers."""
+    companies, _, metrics = transform_mca_entities(raw_dir)
+    return companies, metrics
+
+
+def transform_mca_entities(
+    raw_dir: Path,
+    exact_dirs: tuple[Path, ...] = (),
+    mirror_dirs: tuple[Path, ...] = (),
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    """Clean MCA companies and LLPs at their respective identifier grains."""
     records: list[dict[str, Any]] = []
     meta_latest: dict[str, Any] = {}
     for page_file in sorted(raw_dir.glob("mca_page_*.json")):
@@ -221,6 +231,46 @@ def transform_mca(raw_dir: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
     if not records:
         raise ValueError(f"No MCA records found in {raw_dir}")
 
+    supplemental_records: dict[str, dict[str, Any]] = {}
+    supplemental_metadata: dict[str, dict[str, Any]] = {}
+    for directory in mirror_dirs:
+        for page in sorted(directory.glob("matches_*.json")):
+            if page.name.endswith(".meta.json"):
+                continue
+            meta_file = page.with_name(f"{page.name}.meta.json")
+            if not meta_file.exists():
+                continue
+            metadata = json.loads(meta_file.read_text(encoding="utf-8"))
+            payload = json.loads(page.read_text(encoding="utf-8"))
+            for record in payload["records"]:
+                cin = record["reg_number_raw"].strip().upper()
+                supplemental_records[cin] = {
+                    "CIN": cin,
+                    "CompanyName": record["legal_name_norm"],
+                    "CompanyStatus": record["status"],
+                    "CompanyStateCode": record["addr_region"],
+                }
+                supplemental_metadata[cin] = metadata
+
+    exact_cins = set()
+    for directory in exact_dirs:
+        for page in sorted(directory.glob("cin_*.json")):
+            if page.name.endswith(".meta.json"):
+                continue
+            meta_file = page.with_name(f"{page.name}.meta.json")
+            if not meta_file.exists():
+                continue
+            payload = json.loads(page.read_text(encoding="utf-8"))
+            for record in payload.get("records", []):
+                cin = record["CIN"]
+                if cin == page.stem.removeprefix("cin_"):
+                    exact_cins.add(cin)
+                    supplemental_records[cin] = record
+                    supplemental_metadata[cin] = json.loads(meta_file.read_text(encoding="utf-8"))
+    record_metadata = [meta_latest] * len(records)
+    records.extend(supplemental_records.values())
+    record_metadata.extend(supplemental_metadata[cin] for cin in supplemental_records)
+
     df = pd.DataFrame(records)
     drift = check_schema_drift(
         "mca_company",
@@ -231,33 +281,53 @@ def transform_mca(raw_dir: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
         raise ValueError(f"Breaking schema drift in MCA JSON: missing {drift.missing_columns}")
 
     raw_rows = len(df)
-    parsed_rows: list[dict[str, Any]] = []
+    company_rows: list[dict[str, Any]] = []
+    llp_rows: list[dict[str, Any]] = []
     invalid_cin_count = 0
+    ingested_at = meta_latest.get("fetched_at", datetime.now(timezone.utc).isoformat())
+    source_version = str(meta_latest.get("source_version", "unknown"))
 
-    for _, row in df.iterrows():
-        cin_raw = normalise_text(row.get("CIN"))
-        if not cin_raw:
-            invalid_cin_count += 1
-            continue
+    def to_float(v: Any) -> float | None:
+        s = normalise_text(v)
+        if not s:
+            return None
         try:
-            parsed = parse_cin(cin_raw)
+            return float(s)
+        except ValueError:
+            return None
+
+    for (_, row), metadata in zip(df.iterrows(), record_metadata, strict=True):
+        identifier = (normalise_text(row.get("CIN")) or "").upper()
+        is_llp = LLPIN_RE.fullmatch(identifier) is not None
+        try:
+            parsed = None if is_llp else parse_cin(identifier)
         except ValueError:
             invalid_cin_count += 1
             continue
 
         addr = normalise_text(row.get("Registered_Office_Address"))
-        state_name = normalise_state(row.get("CompanyStateCode"), iso_hint=parsed.state_code)
+        state_name = normalise_state(row.get("CompanyStateCode"), iso_hint=parsed.state_code if parsed else None)
+        office = {
+            "roc_code": normalise_text(row.get("CompanyROCcode")),
+            "registration_date": normalise_text(row.get("CompanyRegistrationdate_date")),
+            "registered_address": addr,
+            "state_name": state_name,
+            "pincode": extract_pincode(addr),
+            "source": ("mca_company_datagovin_via_companies_directory"
+                       if metadata.get("source") == "mca_company_mirror" else "mca_company_datagovin"),
+            "ingested_at": metadata.get("fetched_at", ingested_at),
+            "source_version": str(metadata.get("source_version", source_version)),
+        }
+        if parsed is None:
+            llp_rows.append({
+                "llpin": identifier,
+                "llp_name": normalise_text(row.get("CompanyName")),
+                "llp_status": normalise_status(row.get("CompanyStatus")),
+                **office,
+            })
+            continue
 
-        def to_float(v: Any) -> float | None:
-            s = normalise_text(v)
-            if not s:
-                return None
-            try:
-                return float(s)
-            except ValueError:
-                return None
-
-        parsed_rows.append({
+        company_rows.append({
             "cin": parsed.cin,
             "company_name": normalise_text(row.get("CompanyName")),
             "company_status": normalise_status(row.get("CompanyStatus")),
@@ -268,35 +338,42 @@ def transform_mca(raw_dir: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
             "incorporation_year": parsed.incorporation_year,
             "ownership_type": parsed.ownership_type,
             "registration_number": parsed.registration_number,
-            "roc_code": normalise_text(row.get("CompanyROCcode")),
             "company_category": normalise_text(row.get("CompanyCategory")),
             "company_class": normalise_text(row.get("CompanyClass")),
             "industrial_classification": normalise_text(row.get("CompanyIndustrialClassification")),
             "authorized_capital": to_float(row.get("AuthorizedCapital")),
             "paidup_capital": to_float(row.get("PaidupCapital")),
-            "registration_date": normalise_text(row.get("CompanyRegistrationdate_date")),
-            "registered_address": addr,
-            "state_name": state_name,
-            "pincode": extract_pincode(addr),
-            "source": "mca_company_datagovin",
-            "ingested_at": meta_latest.get("fetched_at", datetime.now(timezone.utc).isoformat()),
-            "source_version": str(meta_latest.get("source_version", "unknown")),
+            **office,
         })
 
-    out_df = pd.DataFrame(parsed_rows)
-    dup_count = int(out_df.duplicated(subset=["cin"]).sum())
-    out_df = out_df.drop_duplicates(subset=["cin"], keep="first").reset_index(drop=True)
+    company_columns = [
+        "cin", "company_name", "company_status", "listing_status", "cin_listing_flag", "industry_code",
+        "cin_state_code", "incorporation_year", "ownership_type", "registration_number", "roc_code",
+        "company_category", "company_class", "industrial_classification", "authorized_capital", "paidup_capital",
+        "registration_date", "registered_address", "state_name", "pincode", "source", "ingested_at", "source_version",
+    ]
+    llp_columns = [
+        "llpin", "llp_name", "llp_status", "roc_code", "registration_date", "registered_address",
+        "state_name", "pincode", "source", "ingested_at", "source_version",
+    ]
+    out_df = pd.DataFrame(company_rows, columns=company_columns).drop_duplicates("cin", ignore_index=True)
+    llp_df = pd.DataFrame(llp_rows, columns=llp_columns).drop_duplicates("llpin", ignore_index=True)
 
     metrics = {
         "source": "mca_company",
         "raw_rows": raw_rows,
         "clean_rows": len(out_df),
-        "invalid_cin_dropped": invalid_cin_count,
-        "duplicates_dropped": dup_count,
-        "null_rate_pincode": round(float(out_df["pincode"].isna().mean()), 4),
-        "null_rate_state_name": round(float(out_df["state_name"].isna().mean()), 4),
+        "invalid_cin_dropped": invalid_cin_count + len(llp_rows),
+        "invalid_identifier_dropped": invalid_cin_count,
+        "duplicates_dropped": len(company_rows) - len(out_df),
+        "llp_rows": len(llp_df),
+        "llp_duplicates_dropped": len(llp_rows) - len(llp_df),
+        "exact_lookup_rows": len(exact_cins),
+        "registry_mirror_rows": len(supplemental_records) - len(exact_cins),
+        "null_rate_pincode": round(float(out_df["pincode"].isna().mean()), 4) if len(out_df) else None,
+        "null_rate_state_name": round(float(out_df["state_name"].isna().mean()), 4) if len(out_df) else None,
     }
-    return out_df, metrics
+    return out_df, llp_df, metrics
 
 
 def transform_gst_hsn_sac(raw_dir: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
@@ -425,3 +502,38 @@ def transform_gleif_lei(raw_dir: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
         "null_rate_pincode": round(float(df["pincode"].isna().mean()), 4),
     }
     return df, metrics
+
+
+def build_gleif_identifier_bridge(lei_df: pd.DataFrame) -> pd.DataFrame:
+    """Capture shaped GLEIF references and checksum-passing embedded PAN segments."""
+    columns = [
+        "lei", "identifier_type", "identifier_value", "extraction_method",
+        "source_field", "registration_authority_id", "gstin_checksum_valid",
+        "source", "ingested_at", "source_version",
+    ]
+    rows: list[dict[str, Any]] = []
+    for record in lei_df.itertuples(index=False):
+        reference = record.registered_as
+        if not isinstance(reference, str):
+            continue
+        provenance = {
+            "lei": record.lei,
+            "source_field": "attributes.entity.registeredAs",
+            "registration_authority_id": record.registration_authority_id,
+            "source": record.source,
+            "ingested_at": record.ingested_at,
+            "source_version": record.source_version,
+        }
+        if PAN_RE.fullmatch(reference):
+            rows.append(dict(provenance, identifier_type="PAN", identifier_value=reference,
+                             extraction_method="source_reference", gstin_checksum_valid=None))
+        elif GSTIN_RE.fullmatch(reference):
+            gstin = parse_gstin(reference)
+            rows.append(dict(provenance, identifier_type="GSTIN", identifier_value=gstin.gstin,
+                             extraction_method="source_reference", gstin_checksum_valid=gstin.checksum_valid))
+            if gstin.checksum_valid:
+                rows.append(dict(provenance, identifier_type="PAN", identifier_value=gstin.pan_segment,
+                                 extraction_method="gstin_pan_segment", gstin_checksum_valid=True))
+    bridge = pd.DataFrame(rows, columns=columns)
+    bridge["gstin_checksum_valid"] = bridge["gstin_checksum_valid"].astype("boolean")
+    return bridge

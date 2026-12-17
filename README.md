@@ -30,3 +30,11 @@ export DATA_GOV_IN_API_KEY="your_free_datagovin_key"  # optional; defaults to pu
 # 4. Run unit & warehouse idempotency tests
 .venv/bin/pytest -v
 ```
+
+## Exact CIN enrichment
+
+After the warehouse load, run `.venv/bin/python -m src.ingest.mca_exact` to query the MCA OGD resource for CIN-shaped GLEIF references missing from the current company dimension. The command records successful responses, including exact misses, and can resume after an API limit. Set `DATA_GOV_IN_API_KEY` for a registered API key. Load the warehouse again to apply the saved results.
+
+The same command accepts `--registry-export PATH` for the [pinned Companies.Directory export of MCA OGD data](https://huggingface.co/datasets/companies-directory/india-companies-official/tree/ccc0be439c3dd2631babe4a25efdd6c86833aebb). The export is a Companies.Directory CC BY 4.0 compilation of MCA data published through OGD under GODL India. Only rows with exact candidate CINs are landed. Direct MCA records take precedence over the compilation. The mirror supplies name, status, and state, and unavailable fields remain null.
+
+`warehouse.dim_llp` uses LLPINs from the MCA feed. `warehouse.bridge_lei_identifier` stores PAN- and GSTIN-shaped GLEIF source references and labels PAN segments derived from checksum-passing GSTINs. Its checksum field describes local format validation. GST registration verification requires credentials for an authorized provider.

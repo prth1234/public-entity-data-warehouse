@@ -5,9 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
+import duckdb
 import pytest
 
+from src.ingest import mca_exact
 from src.ingest.raw_landing import write_raw_payload
 from src.transform.pincode import backfill_branch_pincodes, transform_pincode_directory
 from src.transform.standardise import extract_pincode, normalise_state
@@ -102,16 +105,74 @@ def test_raw_landing_writer(tmp_path: Path) -> None:
     assert meta["source_version"] == "v1"
 
 
-def test_warehouse_idempotency() -> None:
+def test_warehouse_idempotency(tmp_path: Path) -> None:
     root = Path.cwd()
-    res1 = run_warehouse_load(root)
-    res2 = run_warehouse_load(root)
+    database = tmp_path / "zintrl_test.duckdb"
+    res1 = run_warehouse_load(root, database)
+    with duckdb.connect(str(database)) as con:
+        con.execute("""
+            INSERT INTO warehouse.dim_hsn_sac
+            VALUES ('0000', 'HSN', 'Legacy-only row', NULL, 'test', 'test', 'test')
+        """)
+    res2 = run_warehouse_load(root, database)
     assert res2["scd_inserts_this_run"] == 0
-    assert res1["warehouse_counts"] == res2["warehouse_counts"]
+    expected_counts = dict(res1["warehouse_counts"])
+    expected_counts["dim_hsn_sac"] += 1
+    assert res2["warehouse_counts"] == expected_counts
     assert res2["warehouse_counts"]["dim_bank_branch"] >= 180000
     assert res2["warehouse_counts"]["dim_company"] >= 30
     assert res2["warehouse_counts"]["dim_pincode"] >= 19000
     assert res2["warehouse_counts"]["dim_lei"] >= 10000
+    assert res2["warehouse_counts"]["dim_llp"] > 0
+    assert res2["warehouse_counts"]["bridge_lei_identifier"] > 0
+    with duckdb.connect(str(database), read_only=True) as con:
+        assert con.execute("""
+            SELECT count(*) FROM warehouse.dim_hsn_sac WHERE code_type NOT IN ('HSN', 'SAC')
+        """).fetchone() == (0,)
+        assert con.execute("""
+            SELECT description FROM warehouse.dim_hsn_sac WHERE code_type = 'HSN' AND tariff_code = '0000'
+        """).fetchone() == ("Legacy-only row",)
+        assert con.execute("""
+            SELECT count(*) FROM warehouse.bridge_lei_identifier
+            WHERE extraction_method = 'gstin_pan_segment' AND gstin_checksum_valid IS DISTINCT FROM TRUE
+        """).fetchone() == (0,)
+
+
+def test_mca_exact_rejects_unfiltered_responses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second = "L10000GJ2000PLC000001", "L10000GJ2000PLC000002"
+    database = tmp_path / "zintrl_test.duckdb"
+    with duckdb.connect(str(database)) as con:
+        con.execute("CREATE SCHEMA warehouse")
+        con.execute("CREATE TABLE warehouse.dim_company (cin VARCHAR, is_current BOOLEAN)")
+        con.execute("CREATE TABLE warehouse.dim_lei (registered_as VARCHAR)")
+        con.execute("INSERT INTO warehouse.dim_lei VALUES (?), (?)", [first, second])
+
+    requests = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def get(self, url, params):
+            requests.append(params["filters[CIN]"])
+            payload = {"status": "ok", "total": 1, "records": [{"CIN": first}]}
+            text = json.dumps(payload)
+            return SimpleNamespace(status_code=200, text=text, content=text.encode())
+
+    monkeypatch.setattr(mca_exact, "PoliteHttpClient", FakeClient)
+    monkeypatch.setattr(mca_exact, "check_robots", lambda *args, **kwargs: SimpleNamespace(allowed=True))
+    results = mca_exact.recover_mca_cins(tmp_path, database)
+    assert results["found"] == 1
+    assert results["stop_reason"] == "Unexpected exact-CIN response"
+    assert requests == [first, second]
+    assert len(list(tmp_path.glob(f"data/raw/mca_company_exact/*/cin_{first}.json"))) == 1
+    assert not list(tmp_path.glob(f"data/raw/mca_company_exact/*/cin_{second}.json"))
 
 
 def test_pincode_transform_and_backfill(tmp_path: Path) -> None:

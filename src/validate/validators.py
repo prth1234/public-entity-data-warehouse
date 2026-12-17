@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field, field_validator
 
 IFSC_RE = re.compile(r"^[A-Z]{4}0[A-Z0-9]{6}$")
 CIN_RE = re.compile(r"^([LU])(\d{5})([A-Z]{2})(\d{4})([A-Z]{3})(\d{6})$")
+LLPIN_RE = re.compile(r"[A-Z]{3}-[0-9]{4}")
+PAN_RE = re.compile(r"[A-Z]{5}[0-9]{4}[A-Z]")
 GSTIN_RE = re.compile(
     r"^([0-3][0-9])([A-Z]{5}[0-9]{4}[A-Z])([1-9A-Z])(Z)([0-9A-Z])$"
 )
