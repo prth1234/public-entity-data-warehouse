@@ -77,6 +77,8 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
         con.execute(ddl_sql)
         # Ensure schema evolution on existing DuckDB file
         con.execute("ALTER TABLE warehouse.dim_bank_branch ADD COLUMN IF NOT EXISTS pincode_source VARCHAR")
+        con.execute("ALTER TABLE warehouse.dim_gstin ADD COLUMN IF NOT EXISTS gstin_status VARCHAR DEFAULT 'reported_not_verified'")
+        con.execute("ALTER TABLE warehouse.fact_gst_registration ADD COLUMN IF NOT EXISTS gstin_status VARCHAR DEFAULT 'reported_not_verified'")
         for table in ("dim_company", "dim_llp", "fact_company_status_snapshot"):
             con.execute(f"ALTER TABLE warehouse.{table} ADD COLUMN IF NOT EXISTS source_type VARCHAR")
 
@@ -120,7 +122,7 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
                 neft, rtgs, imps, upi, source, ingested_at, source_version
             FROM stg_ifsc_df
         """)
-        con.execute("INSERT OR REPLACE INTO warehouse.dim_gstin SELECT * FROM stg_gstin_df")
+        con.execute("INSERT OR REPLACE INTO warehouse.dim_gstin BY NAME SELECT * FROM stg_gstin_df")
         # Repair legacy reversed keys before applying the latest tariff source.
         con.execute("""
             INSERT OR IGNORE INTO warehouse.dim_hsn_sac BY NAME
@@ -168,7 +170,7 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
         )
         con.execute(
             f"""
-            INSERT OR REPLACE INTO warehouse.fact_gst_registration
+            INSERT OR REPLACE INTO warehouse.fact_gst_registration BY NAME
             SELECT
                 gstin, gst_state_code, pan_segment, registration_status, checksum_valid,
                 '{snapshot_date}' AS snapshot_date,

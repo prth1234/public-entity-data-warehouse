@@ -204,12 +204,14 @@ WHERE (m.registry_id_type = 'CIN' AND substr(t.pan_value, 4, 1) = 'C')
 -- The independently matched subset also has a record in the loaded MCA master.
 CREATE OR REPLACE VIEW warehouse.v_mca_tax_identifier_link AS
 SELECT r.registry_id_type, r.registry_id, c.company_name AS mca_name, c.source AS mca_source,
-       r.lei, r.authority_id, r.identifier_type, r.identifier_value, r.pan_value
+       r.lei, r.authority_id, r.identifier_type, r.identifier_value, r.pan_value,
+       CASE WHEN c.source='mca_company_datagovin' THEN 'direct_official' ELSE 'bulk_copy' END AS mca_source_type
 FROM warehouse.v_gleif_mca_tax_reference r
 JOIN warehouse.dim_company c ON r.registry_id_type = 'CIN' AND r.registry_id = c.cin AND c.is_current
 UNION ALL
 SELECT r.registry_id_type, r.registry_id, p.llp_name, p.source,
-       r.lei, r.authority_id, r.identifier_type, r.identifier_value, r.pan_value
+       r.lei, r.authority_id, r.identifier_type, r.identifier_value, r.pan_value,
+       CASE WHEN p.source='mca_company_datagovin' THEN 'direct_official' ELSE 'bulk_copy' END
 FROM warehouse.v_gleif_mca_tax_reference r
 JOIN warehouse.dim_llp p ON r.registry_id_type = 'LLPIN' AND r.registry_id = p.llpin;
 
@@ -230,7 +232,8 @@ WITH registry_pan_counts AS (
     GROUP BY ALL
 )
 SELECT g.registry_id_type, g.registry_id, g.mca_name, g.mca_source, g.lei,
-       g.identifier_value AS gstin, g.pan_value AS pan,
+       g.identifier_value AS gstin, g.pan_value AS pan, g.mca_source_type,
+       'reported_not_verified' AS gstin_status,
        c.income_tax_pan_agrees, c.dgft_iec_agrees,
        r.distinct_pans > 1 AS conflicting_pans_for_registry,
        p.distinct_registries > 1 AS pan_shared_across_registries
