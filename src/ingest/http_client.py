@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any
 from urllib.parse import urlparse
 
@@ -25,6 +26,23 @@ class HttpResponse:
     elapsed_ms: float
 
 
+class HostRateLimiter:
+    """Share minimum request-start intervals between concurrent clients."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._last_request_by_host: dict[str, float] = {}
+
+    def wait(self, host: str, minimum_delay: float) -> None:
+        with self._lock:
+            last = self._last_request_by_host.get(host)
+            if last is not None:
+                elapsed = time.monotonic() - last
+                if elapsed < minimum_delay:
+                    time.sleep(minimum_delay - elapsed)
+            self._last_request_by_host[host] = time.monotonic()
+
+
 class PoliteHttpClient:
     """HTTP client enforcing per-host rate limits, retries, and backoff."""
 
@@ -35,13 +53,14 @@ class PoliteHttpClient:
         max_retries: int = 3,
         backoff_base_s: float = 1.0,
         min_delay_per_host_s: float = 0.5,
+        rate_limiter: HostRateLimiter | None = None,
     ) -> None:
         self.user_agent = user_agent
         self.timeout_s = timeout_s
         self.max_retries = max_retries
         self.backoff_base_s = backoff_base_s
         self.min_delay_per_host_s = min_delay_per_host_s
-        self._last_request_by_host: dict[str, float] = {}
+        self._rate_limiter = rate_limiter or HostRateLimiter()
         self._client = httpx.Client(
             headers={"User-Agent": self.user_agent},
             timeout=self.timeout_s,
@@ -49,13 +68,7 @@ class PoliteHttpClient:
         )
 
     def _respect_rate_limit(self, url: str) -> None:
-        host = urlparse(url).netloc
-        last = self._last_request_by_host.get(host)
-        if last is not None:
-            elapsed = time.monotonic() - last
-            if elapsed < self.min_delay_per_host_s:
-                time.sleep(self.min_delay_per_host_s - elapsed)
-        self._last_request_by_host[host] = time.monotonic()
+        self._rate_limiter.wait(urlparse(url).netloc, self.min_delay_per_host_s)
 
     def get(
         self,

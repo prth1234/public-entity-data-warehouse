@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,9 +12,10 @@ import duckdb
 import pytest
 
 from src.ingest import mca_exact
+from src.ingest import gleif_full_mca
 from src.ingest.raw_landing import write_raw_payload
 from src.transform.pincode import backfill_branch_pincodes, transform_pincode_directory
-from src.transform.standardise import extract_pincode, normalise_state, transform_gleif_lei
+from src.transform.standardise import extract_pincode, normalise_state, transform_gleif_lei, transform_gleif_entities
 import pandas as pd
 from src.validate.schema_drift import check_schema_drift
 from src.validate.validators import (
@@ -135,6 +137,63 @@ def test_gleif_mca_supplement_preserves_base_records(tmp_path: Path) -> None:
     assert by_lei.loc[first, "source_version"] == "targeted"
     assert by_lei.loc[second, "legal_name"] == "Preserved"
     assert metrics["duplicates_dropped"] == 1
+
+
+def test_gleif_partition_keeps_boundary_days(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeClient:
+        def get(self, url, params):
+            start, end = (date.fromisoformat(v)
+                          for v in params["filter[registration.initialRegistrationDate]"].split(".."))
+            count = 2 * (end - start).days
+            return SimpleNamespace(status_code=200, text=json.dumps({"meta": {"pagination": {"total": count}}}))
+
+    monkeypatch.setattr(gleif_full_mca, "MAX_SLICE_SIZE", 4)
+    slices = gleif_full_mca.plan_slices(FakeClient(), date(2020, 1, 1), date(2020, 1, 6))
+    assert sum(item["expected"] for item in slices) == 10
+    assert all(left["end"] == right["start"] for left, right in zip(slices, slices[1:]))
+
+
+def test_gleif_tax_crosswalk_uses_authority_and_checksum(tmp_path: Path) -> None:
+    cin = "U27900GJ2025PTC166696"
+    pan = "AAACB1234D"
+    prefix = "24" + pan + "1Z"
+    gstin = prefix + compute_gstin_checksum(prefix)
+    invalid_gstin = prefix + ("0" if gstin[-1] != "0" else "1")
+    record = {
+        "id": "SYNTHETICLEI",
+        "attributes": {
+            "entity": {"legalName": {"name": "Test Company"},
+                       "registeredAt": {"id": "RA000394"}, "registeredAs": cin},
+            "registration": {
+                "otherValidationAuthorities": [
+                    {"validatedAt": {"id": "RA000754"}, "validatedAs": gstin},
+                    {"validatedAt": {"id": "RA000754"}, "validatedAs": invalid_gstin},
+                    {"validatedAt": {"id": "RA001095"}, "validatedAs": pan},
+                ]
+            },
+        },
+    }
+    path, _ = write_raw_payload(
+        base_dir=tmp_path, source="gleif_lei", date_str="2026-12-18",
+        filename="gleif_in_page_0001.json", payload=json.dumps({"data": [record]}).encode(),
+        source_url="https://example.org", http_status=200, source_version="test",
+    )
+    _, refs, _ = transform_gleif_entities(path.parent)
+    assert len(refs) == 4
+    with duckdb.connect(":memory:") as con:
+        con.execute(Path("warehouse/ddl.sql").read_text())
+        con.register("refs", refs)
+        con.execute("INSERT INTO warehouse.bridge_lei_registry_reference BY NAME SELECT * FROM refs")
+        con.execute("""
+            INSERT INTO warehouse.dim_company(
+                company_sk, cin, company_name, record_hash, valid_from, valid_to, is_current,
+                source, ingested_at, source_version
+            ) VALUES ('x', ?, 'Test Company', 'x', '2026', '9999', TRUE, 'test', '2026', 'test')
+        """, [cin])
+        assert con.execute("""
+            SELECT registry_id, gstin, pan, income_tax_pan_agrees, conflicting_pans_for_registry
+            FROM warehouse.v_mca_gstin_pan_links
+        """).fetchall() == [(cin, gstin, pan, True, False)]
 
 
 def test_warehouse_idempotency(tmp_path: Path) -> None:

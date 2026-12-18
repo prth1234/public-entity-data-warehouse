@@ -36,13 +36,57 @@ export DATA_GOV_IN_API_KEY="your_free_datagovin_key"  # optional; defaults to pu
 To land additional GLEIF records under the Indian MCA registry authority, run
 `.venv/bin/python -m src.ingest.gleif_ingest --registered-at-mca --max-pages 50`.
 For a smaller independently checkpointed slice, add
-`--registration-dates 2020-01-01..2020-12-31`. The loader combines these
+`--registration-dates 2020-01-01..2021-01-01`. The loader combines these
 supplemental pages with the main GLEIF dataset and deduplicates on LEI.
 The REST API limits each query to 10,000 results, so choose registration-date
 ranges with fewer records when complete slice coverage is needed.
+
+### Full MCA-authority LEI download
+
+Run `.venv/bin/python -m src.ingest.gleif_full_mca --run-date YYYY-MM-DD`
+to inventory the official GLEIF MCA-authority slice and land all reported
+records in independently checkpointed initial-registration date ranges.
+The API's upper date boundary ends at midnight. Exact-midnight records can be
+returned by adjacent intervals and are deduplicated. Reuse the same run date to resume.
+The saved plan records the initial API total and each partition's expected count.
+Run the same command with `--verify-only` to check page checksums, partition
+totals and unique LEI counts without network calls. Parallel workers share a
+single request-start limiter for the GLEIF host.
+The loader parses one raw page at a time and keeps the newest projected record
+per LEI. The MCA mirror can be scanned locally for those registry IDs using
+`src.ingest.mca_exact --registry-export`; the full mirror need not be loaded
+into the warehouse.
 
 After the warehouse load, run `.venv/bin/python -m src.ingest.mca_exact` to query the MCA OGD resource for CIN-shaped GLEIF references missing from the current company dimension. The command records successful responses, including exact misses, and can resume after an API limit. Set `DATA_GOV_IN_API_KEY` for a registered API key. Load the warehouse again to apply the saved results.
 
 The same command accepts `--registry-export PATH` for the [pinned Companies.Directory export of MCA OGD data](https://huggingface.co/datasets/companies-directory/india-companies-official/tree/ccc0be439c3dd2631babe4a25efdd6c86833aebb). The export is a Companies.Directory CC BY 4.0 compilation of MCA data published through OGD under GODL India. Only rows with exact candidate CINs are landed. Direct MCA records take precedence over the compilation. The mirror supplies name, status, and state, and unavailable fields remain null.
 
 `warehouse.dim_llp` uses LLPINs from the MCA feed. `warehouse.bridge_lei_identifier` stores PAN- and GSTIN-shaped GLEIF source references and labels PAN segments derived from checksum-passing GSTINs. Its checksum field describes local format validation. GST registration verification requires credentials for an authorized provider.
+
+For broader LLP coverage, the registered OGD API supports the empty
+`CompanyClass` filter used by the LLP feed. Land it separately with
+`.venv/bin/python -m src.ingest.mca_ingest --llp-only --page-size 500`
+when your API key supports that page size. The loader selects exact GLEIF LLPIN
+targets from those pages. The public sample key is limited to ten rows per
+request; `.venv/bin/python -m src.ingest.mca_exact --llp-with-tax --limit 100`
+supports a smaller, resumable lookup prioritized by tax identity evidence.
+
+### MCA, LEI, GSTIN and PAN crosswalk
+
+`warehouse.bridge_lei_registry_reference` preserves the source's primary and
+secondary registration/validation authorities, raw identifier values and
+checksum outcomes. `warehouse.v_gleif_mca_tax_reference` retains source-attributed
+registry and tax chains even if the corresponding MCA master row is unavailable.
+`warehouse.v_mca_tax_identifier_link` joins the
+MCA-registered CIN or LLPIN to tax references on the same LEI, and
+`warehouse.v_mca_gstin_pan_links` exposes the checksum-passing GSTIN and
+embedded PAN with separate flags for agreement with an Income Tax PAN or IEC,
+and for conflicting or shared PANs. These are evidence from the captured
+registry records; live taxpayer-status verification uses an authorized provider.
+
+To review unresolved CINs that have an exact normalized name and matching
+state, incorporation year and registration-number components in the mirror,
+run `.venv/bin/python -m src.ingest.mca_alias_review --registry-export PATH`.
+Its output is stored as a separate candidate inventory and excluded from
+exact joins. The measured full run is documented in
+[the run report](docs/runs/2026-12-18_full_gleif_mca.md).

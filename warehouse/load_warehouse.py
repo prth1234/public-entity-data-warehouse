@@ -16,7 +16,7 @@ from src.transform.standardise import (
     build_gleif_identifier_bridge,
     build_state_dim_df,
     build_validated_gstin_fixture_df,
-    transform_gleif_lei,
+    transform_gleif_entities,
     transform_gst_hsn_sac,
     transform_ifsc,
     transform_mca_entities,
@@ -57,14 +57,19 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
     exact_dirs = tuple(sorted(directory for directory in exact_root.glob("*") if directory.is_dir()))
     mirror_root = base_dir / "data" / "raw" / "mca_company_mirror"
     mirror_dirs = tuple(sorted(directory for directory in mirror_root.glob("*") if directory.is_dir()))
+    llp_bulk_root = base_dir / "data" / "raw" / "mca_llp_bulk"
+    llp_bulk_dirs = tuple(sorted(directory for directory in llp_bulk_root.glob("*") if directory.is_dir()))
 
     state_df = build_state_dim_df()
     ifsc_df, ifsc_metrics = transform_ifsc(ifsc_dir)
     pincode_df, pincode_metrics = transform_pincode_directory(pincode_dir)
     ifsc_df, backfill_stats = backfill_branch_pincodes(ifsc_df, pincode_df)
-    mca_df, llp_df, mca_metrics = transform_mca_entities(mca_dir, exact_dirs, mirror_dirs)
+    lei_df, lei_reference_df, lei_metrics = transform_gleif_entities(gleif_dir, gleif_mca_dirs)
+    llp_targets = set(lei_reference_df.loc[lei_reference_df["identifier_type"] == "LLPIN", "identifier_value"])
+    mca_df, llp_df, mca_metrics = transform_mca_entities(
+        mca_dir, exact_dirs, mirror_dirs, llp_bulk_dirs, llp_targets
+    )
     hsn_df, hsn_metrics = transform_gst_hsn_sac(gst_dir)
-    lei_df, lei_metrics = transform_gleif_lei(gleif_dir, gleif_mca_dirs)
     lei_identifier_df = build_gleif_identifier_bridge(lei_df)
     gstin_df = build_validated_gstin_fixture_df()
 
@@ -88,6 +93,7 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
         con.register("stg_llp_df", llp_df)
         con.register("stg_hsn_df", hsn_df)
         con.register("stg_lei_df", lei_df)
+        con.register("stg_lei_registry_reference_df", lei_reference_df)
         con.register("stg_lei_identifier_df", lei_identifier_df)
         con.register("stg_pincode_df", pincode_df)
         con.register("stg_gstin_df", gstin_df)
@@ -98,6 +104,10 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
         con.execute("CREATE OR REPLACE TABLE raw_staging.stg_llp AS SELECT * FROM stg_llp_df")
         con.execute("CREATE OR REPLACE TABLE raw_staging.stg_hsn_sac AS SELECT * FROM stg_hsn_df")
         con.execute("CREATE OR REPLACE TABLE raw_staging.stg_lei AS SELECT * FROM stg_lei_df")
+        con.execute("""
+            CREATE OR REPLACE TABLE raw_staging.stg_lei_registry_reference
+            AS SELECT * FROM stg_lei_registry_reference_df
+        """)
         con.execute("CREATE OR REPLACE TABLE raw_staging.stg_lei_identifier AS SELECT * FROM stg_lei_identifier_df")
         con.execute("CREATE OR REPLACE TABLE raw_staging.stg_pincode AS SELECT * FROM stg_pincode_df")
         con.execute("CREATE OR REPLACE TABLE raw_staging.stg_gstin AS SELECT * FROM stg_gstin_df")
@@ -136,6 +146,14 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
             WHERE lei IN (SELECT lei FROM stg_lei_df)
         """)
         con.execute("INSERT INTO warehouse.bridge_lei_identifier BY NAME SELECT * FROM stg_lei_identifier_df")
+        con.execute("""
+            DELETE FROM warehouse.bridge_lei_registry_reference
+            WHERE lei IN (SELECT lei FROM stg_lei_df)
+        """)
+        con.execute("""
+            INSERT INTO warehouse.bridge_lei_registry_reference BY NAME
+            SELECT * FROM stg_lei_registry_reference_df
+        """)
         con.execute("INSERT OR REPLACE INTO warehouse.dim_llp BY NAME SELECT * FROM stg_llp_df")
         con.execute("INSERT OR REPLACE INTO warehouse.dim_pincode SELECT * FROM stg_pincode_df")
 
@@ -234,6 +252,7 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
             "dim_hsn_sac": con.execute("SELECT COUNT(*) FROM warehouse.dim_hsn_sac").fetchone()[0],
             "dim_lei": con.execute("SELECT COUNT(*) FROM warehouse.dim_lei").fetchone()[0],
             "bridge_lei_identifier": con.execute("SELECT COUNT(*) FROM warehouse.bridge_lei_identifier").fetchone()[0],
+            "bridge_lei_registry_reference": con.execute("SELECT COUNT(*) FROM warehouse.bridge_lei_registry_reference").fetchone()[0],
             "dim_pincode": con.execute("SELECT COUNT(*) FROM warehouse.dim_pincode").fetchone()[0],
             "fact_company_status_snapshot": con.execute("SELECT COUNT(*) FROM warehouse.fact_company_status_snapshot").fetchone()[0],
             "fact_gst_registration": con.execute("SELECT COUNT(*) FROM warehouse.fact_gst_registration").fetchone()[0],

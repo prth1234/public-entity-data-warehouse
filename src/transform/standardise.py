@@ -11,7 +11,7 @@ from typing import Any
 import pandas as pd
 
 from src.validate.schema_drift import check_schema_drift
-from src.validate.validators import GSTIN_RE, IFSC_RE, LLPIN_RE, PAN_RE, parse_cin, parse_gstin
+from src.validate.validators import CIN_RE, GSTIN_RE, IFSC_RE, LLPIN_RE, PAN_RE, parse_cin, parse_gstin
 
 PINCODE_RE = re.compile(r"\b([1-8][0-9]{5})\b")
 MULTI_SPACE_RE = re.compile(r"\s+")
@@ -217,6 +217,8 @@ def transform_mca_entities(
     raw_dir: Path,
     exact_dirs: tuple[Path, ...] = (),
     mirror_dirs: tuple[Path, ...] = (),
+    llp_bulk_dirs: tuple[Path, ...] = (),
+    llp_targets: set[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     """Clean MCA companies and LLPs at their respective identifier grains."""
     records: list[dict[str, Any]] = []
@@ -233,6 +235,7 @@ def transform_mca_entities(
 
     supplemental_records: dict[str, dict[str, Any]] = {}
     supplemental_metadata: dict[str, dict[str, Any]] = {}
+    mirror_cins = set()
     for directory in mirror_dirs:
         for page in sorted(directory.glob("matches_*.json")):
             if page.name.endswith(".meta.json"):
@@ -244,6 +247,7 @@ def transform_mca_entities(
             payload = json.loads(page.read_text(encoding="utf-8"))
             for record in payload["records"]:
                 cin = record["reg_number_raw"].strip().upper()
+                mirror_cins.add(cin)
                 supplemental_records[cin] = {
                     "CIN": cin,
                     "CompanyName": record["legal_name_norm"],
@@ -251,6 +255,24 @@ def transform_mca_entities(
                     "CompanyStateCode": record["addr_region"],
                 }
                 supplemental_metadata[cin] = metadata
+
+    bulk_llpins = set()
+    for directory in llp_bulk_dirs:
+        for page in sorted(directory.glob("mca_page_*.json")):
+            if page.name.endswith(".meta.json"):
+                continue
+            meta_file = page.with_name(f"{page.name}.meta.json")
+            if not meta_file.exists():
+                continue
+            metadata = json.loads(meta_file.read_text(encoding="utf-8"))
+            payload = json.loads(page.read_text(encoding="utf-8"))
+            for record in payload.get("records", []):
+                llpin = (normalise_text(record.get("CIN")) or "").upper()
+                if llp_targets is None or llpin not in llp_targets:
+                    continue
+                bulk_llpins.add(llpin)
+                supplemental_records[llpin] = record
+                supplemental_metadata[llpin] = metadata
 
     exact_cins = set()
     for directory in exact_dirs:
@@ -369,7 +391,8 @@ def transform_mca_entities(
         "llp_rows": len(llp_df),
         "llp_duplicates_dropped": len(llp_rows) - len(llp_df),
         "exact_lookup_rows": len(exact_cins),
-        "registry_mirror_rows": len(supplemental_records) - len(exact_cins),
+        "registry_mirror_rows": len(mirror_cins - exact_cins),
+        "llp_bulk_match_rows": len(bulk_llpins - exact_cins),
         "null_rate_pincode": round(float(out_df["pincode"].isna().mean()), 4) if len(out_df) else None,
         "null_rate_state_name": round(float(out_df["state_name"].isna().mean()), 4) if len(out_df) else None,
     }
@@ -456,7 +479,16 @@ def transform_gleif_lei(
     raw_dir: Path, additional_dirs: tuple[Path, ...] = ()
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Clean and standardise Indian LEI records from official GLEIF API JSON."""
-    records: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    entities, _, metrics = transform_gleif_entities(raw_dir, additional_dirs)
+    return entities, metrics
+
+
+def transform_gleif_entities(
+    raw_dir: Path, additional_dirs: tuple[Path, ...] = ()
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    """Read one raw page at a time and keep the newest projected record for each LEI."""
+    latest: dict[str, tuple[tuple[str, str], dict, list[dict]]] = {}
+    raw_rows = 0
     for directory in (raw_dir, *additional_dirs):
         for page_file in sorted(directory.glob("gleif_in_page_*.json")):
             if page_file.name.endswith(".meta.json"):
@@ -464,47 +496,115 @@ def transform_gleif_lei(
             payload = json.loads(page_file.read_text(encoding="utf-8"))
             meta_file = directory / f"{page_file.name}.meta.json"
             metadata = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else {}
-            records.extend((record, metadata) for record in payload.get("data", []))
+            ingested_at = metadata.get("fetched_at", datetime.now(timezone.utc).isoformat())
+            source_version = str(metadata.get("source_version", "gleif-v1"))
+            artifact = f"{directory.parent.name}/{directory.name}/{page_file.name}"
+            for rec in payload.get("data", []):
+                raw_rows += 1
+                attrs = rec.get("attributes", {})
+                ent = attrs.get("entity", {})
+                registration = attrs.get("registration") or {}
+                lei = str(rec["id"]).strip().upper()
+                priority = (registration.get("lastUpdateDate") or "", ingested_at)
+                if lei in latest and priority < latest[lei][0]:
+                    continue
+                addr = ent.get("legalAddress") or {}
+                reg_at = ent.get("registeredAt") or {}
+                pin_raw = normalise_text(addr.get("postalCode"))
+                reg_as = normalise_text(ent.get("registeredAs"))
+                entity = {
+                    "lei": lei,
+                    "legal_name": normalise_text((ent.get("legalName") or {}).get("name")),
+                    "entity_status": normalise_status(ent.get("status")),
+                    "registration_authority_id": normalise_text(reg_at.get("id")),
+                    "registered_as": reg_as.upper() if reg_as else None,
+                    "city": normalise_text(addr.get("city")),
+                    "country": normalise_text(addr.get("country")),
+                    "pincode": extract_pincode(pin_raw) if pin_raw else None,
+                    "source": "gleif_lei_official",
+                    "ingested_at": ingested_at,
+                    "source_version": source_version,
+                }
+                references = _gleif_registry_references(ent, registration, entity, artifact)
+                latest[lei] = (priority, entity, references)
 
-    if not records:
+    if not latest:
         raise ValueError(f"No GLEIF records found in {raw_dir}")
 
-    rows: list[dict[str, Any]] = []
-    for rec, metadata in records:
-        attrs = rec.get("attributes", {})
-        ent = attrs.get("entity", {})
-        addr = ent.get("legalAddress") or {}
-        reg_at = ent.get("registeredAt") or {}
-        pin_raw = normalise_text(addr.get("postalCode"))
-        pin = extract_pincode(pin_raw) if pin_raw else None
-        reg_as = normalise_text(ent.get("registeredAs"))
-        rows.append({
-            "lei": str(rec["id"]).strip().upper(),
-            "legal_name": normalise_text((ent.get("legalName") or {}).get("name")),
-            "entity_status": normalise_status(ent.get("status")),
-            "registration_authority_id": normalise_text(reg_at.get("id")),
-            "registered_as": reg_as.upper() if reg_as else None,
-            "city": normalise_text(addr.get("city")),
-            "country": normalise_text(addr.get("country")),
-            "pincode": pin,
-            "source": "gleif_lei_official",
-            "ingested_at": metadata.get("fetched_at", datetime.now(timezone.utc).isoformat()),
-            "source_version": str(metadata.get("source_version", "gleif-v1")),
-        })
-
-    df = pd.DataFrame(rows)
-    raw_rows = len(df)
-    dup_count = int(df.duplicated(subset=["lei"]).sum())
-    df = df.sort_values("ingested_at", kind="stable").drop_duplicates(subset=["lei"], keep="last").reset_index(drop=True)
+    df = pd.DataFrame([entity for _, entity, _ in latest.values()])
+    columns = [
+        "lei", "authority_id", "identifier_type", "identifier_value", "source_field",
+        "pan_value", "gstin_checksum_valid", "corroboration_level",
+        "source", "ingested_at", "source_version", "source_artifact",
+    ]
+    reference_df = pd.DataFrame(
+        [reference for _, _, references in latest.values() for reference in references], columns=columns
+    ).drop_duplicates(["lei", "authority_id", "identifier_value", "source_field"], ignore_index=True)
+    reference_df["gstin_checksum_valid"] = reference_df["gstin_checksum_valid"].astype("boolean")
     metrics = {
         "source": "gleif_lei",
         "raw_rows": raw_rows,
         "clean_rows": len(df),
-        "duplicates_dropped": dup_count,
+        "duplicates_dropped": raw_rows - len(df),
+        "registry_reference_rows": len(reference_df),
         "null_rate_registered_as": round(float(df["registered_as"].isna().mean()), 4),
         "null_rate_pincode": round(float(df["pincode"].isna().mean()), 4),
     }
-    return df, metrics
+    return df, reference_df, metrics
+
+
+def _gleif_registry_references(
+    entity: dict, registration: dict, projection: dict, artifact: str
+) -> list[dict]:
+    """Preserve registry identifiers from all three GLEIF reference fields."""
+    references = [
+        (entity.get("registeredAt"), entity.get("registeredAs"), "entity.registeredAs"),
+        (registration.get("validatedAt"), registration.get("validatedAs"), "registration.validatedAs"),
+    ]
+    references.extend(
+        (item.get("validatedAt"), item.get("validatedAs"), "registration.otherValidationAuthorities")
+        for item in registration.get("otherValidationAuthorities") or []
+    )
+    output = []
+    for authority, value, source_field in references:
+        authority_id = normalise_text((authority or {}).get("id"))
+        identifier = normalise_text(value)
+        if not authority_id or not identifier:
+            continue
+        identifier = identifier.upper()
+        identifier_type = "OTHER"
+        pan = None
+        checksum = None
+        if authority_id == "RA000394":
+            if CIN_RE.fullmatch(identifier):
+                identifier_type = "CIN"
+            elif LLPIN_RE.fullmatch(identifier):
+                identifier_type = "LLPIN"
+        elif authority_id == "RA000754" and GSTIN_RE.fullmatch(identifier):
+            identifier_type = "GSTIN"
+            gstin = parse_gstin(identifier)
+            checksum = gstin.checksum_valid
+            pan = gstin.pan_segment if checksum else None
+        elif authority_id in {"RA001095", "RA000709"} and PAN_RE.fullmatch(identifier):
+            identifier_type = "PAN" if authority_id == "RA001095" else "IEC"
+            pan = identifier
+        elif authority_id == "RA000900" and re.fullmatch(r"UDYAM-[A-Z]{2}-[0-9]{2}-[0-9]{7}", identifier):
+            identifier_type = "UDYAM"
+        output.append({
+            "lei": projection["lei"],
+            "authority_id": authority_id,
+            "identifier_type": identifier_type,
+            "identifier_value": identifier,
+            "source_field": source_field,
+            "pan_value": pan,
+            "gstin_checksum_valid": checksum,
+            "corroboration_level": normalise_text(registration.get("corroborationLevel")),
+            "source": projection["source"],
+            "ingested_at": projection["ingested_at"],
+            "source_version": projection["source_version"],
+            "source_artifact": artifact,
+        })
+    return output
 
 
 def build_gleif_identifier_bridge(lei_df: pd.DataFrame) -> pd.DataFrame:

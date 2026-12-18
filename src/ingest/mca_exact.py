@@ -19,24 +19,62 @@ from src.ingest.http_client import PoliteHttpClient
 from src.ingest.mca_ingest import DEFAULT_SAMPLE_KEY, MCA_API_URL
 from src.ingest.raw_landing import write_raw_payload
 from src.ingest.robots_checker import check_robots
-from src.validate.validators import CIN_RE
+from src.validate.validators import CIN_RE, LLPIN_RE
 
 
 def unmatched_cins(db_path: Path) -> list[str]:
     with duckdb.connect(str(db_path), read_only=True) as con:
-        rows = con.execute("""
-            SELECT DISTINCT l.registered_as
-            FROM warehouse.dim_lei l
-            ANTI JOIN warehouse.dim_company c ON c.cin = l.registered_as AND c.is_current
-            WHERE regexp_full_match(l.registered_as, ?)
-            ORDER BY l.registered_as
+        has_refs = con.execute("""
+            SELECT count(*) FROM information_schema.tables
+            WHERE table_schema = 'warehouse' AND table_name = 'bridge_lei_registry_reference'
+        """).fetchone()[0]
+        targets = """
+            SELECT registered_as AS cin FROM warehouse.dim_lei
+            WHERE regexp_full_match(registered_as, ?)
+        """
+        if has_refs:
+            targets += """
+                UNION SELECT identifier_value FROM warehouse.bridge_lei_registry_reference
+                WHERE authority_id = 'RA000394' AND identifier_type = 'CIN'
+            """
+        rows = con.execute(f"""
+            SELECT DISTINCT target.cin FROM ({targets}) target
+            ANTI JOIN warehouse.dim_company c ON c.cin = target.cin AND c.is_current
+            ORDER BY target.cin
         """, [CIN_RE.pattern]).fetchall()
     return [cin for (cin,) in rows]
 
 
 def recover_mca_cins(base_dir: Path, db_path: Path, limit: int | None = None) -> dict[str, int | str]:
     """Fetch exact matches one at a time and resume from saved successful responses."""
-    targets = unmatched_cins(db_path)
+    return recover_mca_identifiers(base_dir, unmatched_cins(db_path), limit)
+
+
+def unmatched_llps_with_tax(db_path: Path) -> list[str]:
+    """Prioritize independently resolving LLPs that already carry tax identity evidence."""
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        rows = con.execute("""
+            SELECT r.identifier_value, bool_or(t.identifier_type = 'GSTIN') AS has_gstin
+            FROM warehouse.bridge_lei_registry_reference r
+            JOIN warehouse.bridge_lei_registry_reference t USING (lei)
+            ANTI JOIN warehouse.dim_llp p ON p.llpin = r.identifier_value
+            WHERE r.authority_id = 'RA000394' AND r.identifier_type = 'LLPIN'
+              AND substr(t.pan_value, 4, 1) = 'F'
+              AND (t.identifier_type IN ('PAN', 'IEC') OR
+                   (t.identifier_type = 'GSTIN' AND t.gstin_checksum_valid))
+            GROUP BY r.identifier_value
+            ORDER BY has_gstin DESC, r.identifier_value
+        """).fetchall()
+    return [llpin for llpin, _ in rows]
+
+
+def recover_mca_identifiers(
+    base_dir: Path, targets: list[str], limit: int | None = None, *, progress: bool = False
+) -> dict[str, int | str]:
+    """Fetch either CIN or LLPIN, validating each response and skipping saved requests."""
+    targets = list(dict.fromkeys(targets))
+    if any(not (CIN_RE.fullmatch(value) or LLPIN_RE.fullmatch(value)) for value in targets):
+        raise ValueError("MCA exact lookup requires normalized CIN or LLPIN values")
     root = base_dir / "data" / "raw" / "mca_company_exact"
     saved = {
         path.stem.removeprefix("cin_")
@@ -95,6 +133,8 @@ def recover_mca_cins(base_dir: Path, db_path: Path, limit: int | None = None) ->
                 date_str=date,
             )
             summary["found" if records else "absent"] += 1
+            if progress and (summary["found"] + summary["absent"]) % 50 == 0:
+                print(f"MCA exact checks: {summary['found']} found, {summary['absent']} absent", flush=True)
     return summary
 
 
@@ -158,10 +198,16 @@ if __name__ == "__main__":
     parser.add_argument("--database", type=Path, default=Path("warehouse/zintrl.duckdb"))
     parser.add_argument("--limit", type=int, help="Maximum requests for this run")
     parser.add_argument("--registry-export", type=Path, help="Local gzip CSV from the pinned Companies.Directory snapshot")
+    parser.add_argument("--llp-with-tax", action="store_true",
+                        help="Look up unmatched LLPINs with tax references in the warehouse")
     args = parser.parse_args()
     if args.limit is not None and args.limit < 0:
         parser.error("--limit must be nonnegative")
     if args.registry_export:
         print(json.dumps(match_registry_export(Path.cwd(), args.database, args.registry_export), indent=2))
+    elif args.llp_with_tax:
+        print(json.dumps(recover_mca_identifiers(
+            Path.cwd(), unmatched_llps_with_tax(args.database), args.limit, progress=True
+        ), indent=2))
     else:
         print(json.dumps(recover_mca_cins(Path.cwd(), args.database, args.limit), indent=2))

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-from src.ingest.http_client import PoliteHttpClient
+from src.ingest.http_client import HostRateLimiter, PoliteHttpClient
 from src.ingest.raw_landing import write_raw_payload
 from src.ingest.robots_checker import check_robots
 
@@ -32,6 +32,7 @@ def ingest_gleif_india(
     date_str: str | None = None,
     registered_at_mca: bool = False,
     registration_dates: str | None = None,
+    rate_limiter: HostRateLimiter | None = None,
 ) -> dict[str, Any]:
     """Paginate through all Indian LEI records following links.next with checkpointing."""
     if date_str is None:
@@ -77,7 +78,8 @@ def ingest_gleif_india(
     pages_this_run = 0
     stopped_reason: str | None = None
 
-    with PoliteHttpClient(timeout_s=30.0, max_retries=3, backoff_base_s=1.0, min_delay_per_host_s=0.5) as client:
+    with PoliteHttpClient(timeout_s=30.0, max_retries=3, backoff_base_s=1.0,
+                          min_delay_per_host_s=0.5, rate_limiter=rate_limiter) as client:
         verdict = check_robots(start_url, client=client)
         if not verdict.allowed:
             raise RuntimeError(f"Blocked by robots.txt: {verdict.reason}")
