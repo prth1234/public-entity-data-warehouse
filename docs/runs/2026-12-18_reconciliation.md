@@ -1,0 +1,6 @@
+# Registry reconciliation
+
+- Observed: the 198,462 MCA-authority LEIs contain 175,283 CIN-bearing LEIs, 23,102 LLPIN-bearing LEIs and 77 other LEIs. Exact linkage resolves 170,854 CIN-bearing LEIs and 400 LLPIN-bearing LEIs. Distinct identifier counts are different because the source permits several references per LEI and several LEIs per identifier.
+- Observed: the net gap of 134 is 76 foreign-company registration numbers (`F` plus five digits), one other/malformed ID, 60 repeated identifier references, less three additional CIN references on the same LEI. No missing primary registration ID occurs among these 77. The signed `gap_delta` in `warehouse.registry_gap_reason` preserves all contributing rows.
+- Observed: earlier snapshot comparison yields 3,039 → 16,601 distinct primary CINs, 13,563 additions and one removal (net 13,562). Exact primary CIN matches rose 2,810 → 15,713, with 12,904 additions and one removal. The later snapshot contains 15,717 distinct primary-linked LEIs. The previously quoted 15,714 is an arithmetic overcount of the net addition.
+- Reproduce with `warehouse/finishing/01_reconciliation.sql`, `SELECT * FROM warehouse.v_resolution_funnel`, and `.venv/bin/python warehouse/finishing/historical_reconciliation.py` (preserved snapshots required).
