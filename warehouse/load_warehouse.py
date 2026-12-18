@@ -12,6 +12,7 @@ import pandas as pd
 
 from warehouse.finishing.company_history import apply_company_scd
 from warehouse.finishing.mca_lookup import saved_records
+from warehouse.finishing.run import refresh_finishing
 
 from src.transform.pincode import backfill_branch_pincodes, transform_pincode_directory
 from src.transform.standardise import (
@@ -179,6 +180,8 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
             FROM stg_gstin_df
             """
         )
+
+        refresh_finishing(con, base_dir)
 
         counts = {
             "dim_state": con.execute("SELECT COUNT(*) FROM warehouse.dim_state").fetchone()[0],
