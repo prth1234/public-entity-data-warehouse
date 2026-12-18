@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,6 +9,8 @@ from typing import Any
 
 import duckdb
 import pandas as pd
+
+from warehouse.finishing.company_history import apply_company_scd
 
 from src.transform.pincode import backfill_branch_pincodes, transform_pincode_directory
 from src.transform.standardise import (
@@ -29,15 +30,6 @@ def latest_raw_date_dir(base_dir: Path, source: str) -> Path:
     if not date_dirs:
         raise FileNotFoundError(f"No raw landing directories found under {source_root}")
     return date_dirs[-1]
-
-
-def _record_hash(row: pd.Series) -> str:
-    payload = "|".join([
-        str(row.get("company_status") or ""),
-        str(row.get("registered_address") or ""),
-        str(row.get("paidup_capital") or ""),
-    ])
-    return hashlib.md5(payload.encode("utf-8")).hexdigest()
 
 
 def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str, Any]:
@@ -159,69 +151,8 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
         con.execute("INSERT OR REPLACE INTO warehouse.dim_llp BY NAME SELECT * FROM stg_llp_df")
         con.execute("INSERT OR REPLACE INTO warehouse.dim_pincode SELECT * FROM stg_pincode_df")
 
-        # SCD Type 2 for warehouse.dim_company
-        mca_df["record_hash"] = mca_df.apply(_record_hash, axis=1)
-        existing_current = con.execute(
-            "SELECT cin, record_hash, source FROM warehouse.dim_company WHERE is_current = TRUE"
-        ).fetchdf()
-        existing_map = {
-            row.cin: (row.record_hash, row.source)
-            for row in existing_current.itertuples(index=False)
-        }
-
-        scd_inserts = []
-        closed_cins = []
-        for _, row in mca_df.iterrows():
-            cin = row["cin"]
-            rhash = row["record_hash"]
-            if existing_map.get(cin) == (rhash, row["source"]):
-                continue  # Idempotent: unchanged
-            if cin in existing_map:
-                closed_cins.append((row["ingested_at"], cin))
-            version_key = f"{cin}|{rhash}|{row['ingested_at']}|{row['source']}"
-            sk = hashlib.sha256(version_key.encode("utf-8")).hexdigest()[:24]
-            scd_inserts.append({
-                "company_sk": sk,
-                "cin": cin,
-                "company_name": row["company_name"],
-                "company_status": row["company_status"],
-                "listing_status": row["listing_status"],
-                "industry_code": row["industry_code"],
-                "cin_state_code": row["cin_state_code"],
-                "incorporation_year": int(row["incorporation_year"]),
-                "ownership_type": row["ownership_type"],
-                "registration_number": row["registration_number"],
-                "roc_code": row["roc_code"],
-                "company_category": row["company_category"],
-                "company_class": row["company_class"],
-                "industrial_classification": row["industrial_classification"],
-                "authorized_capital": row["authorized_capital"],
-                "paidup_capital": row["paidup_capital"],
-                "registration_date": row["registration_date"],
-                "registered_address": row["registered_address"],
-                "state_name": row["state_name"],
-                "gst_state_code": row["gst_state_code"],
-                "pincode": row["pincode"],
-                "record_hash": rhash,
-                "valid_from": row["ingested_at"],
-                "valid_to": "9999-12-31T23:59:59+00:00",
-                "is_current": True,
-                "source": row["source"],
-                "source_type": row["source_type"],
-                "ingested_at": row["ingested_at"],
-                "source_version": row["source_version"],
-            })
-
-        for valid_to_ts, cin in closed_cins:
-            con.execute(
-                "UPDATE warehouse.dim_company SET is_current = FALSE, valid_to = ? WHERE cin = ? AND is_current = TRUE",
-                [valid_to_ts, cin],
-            )
-
-        if scd_inserts:
-            scd_df = pd.DataFrame(scd_inserts)
-            con.register("scd_df", scd_df)
-            con.execute("INSERT INTO warehouse.dim_company BY NAME SELECT * FROM scd_df")
+        # SCD Type 2 by persistent entity key, using every business attribute.
+        scd_insert_count = apply_company_scd(con)
 
         # Facts
         snapshot_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -273,7 +204,7 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
             "gleif_lei": lei_metrics,
         },
         "warehouse_counts": counts,
-        "scd_inserts_this_run": len(scd_inserts),
+        "scd_inserts_this_run": scd_insert_count,
     }
 
 
