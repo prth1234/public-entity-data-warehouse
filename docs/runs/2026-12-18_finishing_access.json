@@ -1,0 +1,28 @@
+{
+  "observed_run_date": "2026-12-18",
+  "mca_exact_public_sample": {
+    "resource": "https://api.data.gov.in/resource/4dbe5667-7b6b-41d7-82af-211562424d9a",
+    "request_start_interval_seconds": 2,
+    "batches": [
+      {"target_limit": 50, "found": 50, "absent": 0, "stop_reason": ""},
+      {"target_limit": 100, "found": 5, "absent": 0, "stop_reason": "ReadTimeout"},
+      {"target_limit": 100, "found": 0, "absent": 0, "stop_reason": "robots.txt fetch error (timed out); failing closed"}
+    ],
+    "checkpoint": "warehouse/lookup_cache/mca_official.jsonl"
+  },
+  "gleif_level2": {
+    "api_robots_url": "https://api.gleif.org/robots.txt",
+    "api_robots_http_status": 200,
+    "api_robots_policy": "User-agent: *\nDisallow:",
+    "request_start_interval_seconds": 1.5,
+    "parent_relationship_records": 40,
+    "reporting_exception_records": 20,
+    "uncovered_intervals_checked": 8,
+    "relationship_collection_http_status": 404,
+    "reporting_exception_collection_http_status": 404,
+    "golden_copy_robots_url": "https://goldencopy.gleif.org/robots.txt",
+    "golden_copy_robots_http_status": 403,
+    "checkpoint": "warehouse/lookup_cache/gleif_level2.jsonl",
+    "gap_checkpoint": "warehouse/lookup_cache/gleif_partition_gaps.jsonl"
+  }
+}

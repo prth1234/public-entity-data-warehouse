@@ -1,84 +1,37 @@
--- Query 1: Cross-source join (MCA Companies + RBI Bank Branches + State Master) by gst_state_code & pincode
-SELECT
-    s.gst_state_code,
-    s.state_name,
-    COUNT(DISTINCT c.cin) AS mca_companies,
-    COUNT(DISTINCT b.ifsc) AS total_bank_branches,
-    COUNT(DISTINCT CASE WHEN b.pincode = c.pincode AND c.pincode IS NOT NULL THEN b.ifsc END) AS branches_in_company_pincode
-FROM warehouse.dim_state s
-LEFT JOIN warehouse.dim_company c
-    ON s.gst_state_code = c.gst_state_code AND c.is_current = TRUE
-LEFT JOIN warehouse.dim_bank_branch b
-    ON s.gst_state_code = b.gst_state_code
-GROUP BY s.gst_state_code, s.state_name
-HAVING COUNT(DISTINCT c.cin) > 0
-ORDER BY mca_companies DESC, total_bank_branches DESC;
+-- Company and branch counts per state. Aggregate independently to avoid a many-to-many explosion.
+WITH companies AS (SELECT gst_state_code,count(*) AS companies FROM warehouse.dim_company WHERE is_current GROUP BY 1),
+     branches AS (SELECT gst_state_code,count(*) AS branches FROM warehouse.dim_bank_branch GROUP BY 1)
+SELECT s.gst_state_code,s.state_name,coalesce(c.companies,0) AS mca_companies,coalesce(b.branches,0) AS bank_branches
+FROM warehouse.dim_state s LEFT JOIN companies c USING(gst_state_code) LEFT JOIN branches b USING(gst_state_code)
+ORDER BY mca_companies DESC;
 
--- Query 2: Company-level banking density enrichment (CIN + Pincode -> Nearby UPI/RTGS-enabled branches)
-SELECT
-    c.cin,
-    c.company_name,
-    c.company_status,
-    c.incorporation_year,
-    c.ownership_type,
-    c.state_name,
-    c.pincode,
-    COUNT(b.ifsc) AS branches_in_same_pincode,
-    SUM(CASE WHEN b.upi THEN 1 ELSE 0 END) AS upi_enabled_branches
-FROM warehouse.dim_company c
-LEFT JOIN warehouse.dim_bank_branch b
-    ON c.pincode = b.pincode
-WHERE c.is_current = TRUE
-GROUP BY
-    c.cin, c.company_name, c.company_status, c.incorporation_year,
-    c.ownership_type, c.state_name, c.pincode
-ORDER BY branches_in_same_pincode DESC, c.cin
-LIMIT 10;
+-- Company/pincode proximity; district-inferred count is explicitly approximate.
+WITH banks AS (SELECT pincode,count(*) FILTER(WHERE pincode_source='original') AS recorded_branches,
+ count(*) FILTER(WHERE pincode_source='inferred_from_district') AS approximate_district_inferred_branches,
+ count(*) FILTER(WHERE pincode_source='original' AND upi) AS recorded_upi_branches FROM warehouse.dim_bank_branch GROUP BY 1)
+SELECT c.cin,c.company_name,c.pincode,coalesce(b.recorded_branches,0) AS recorded_branches,
+ coalesce(b.approximate_district_inferred_branches,0) AS approximate_district_inferred_branches,
+ coalesce(b.recorded_upi_branches,0) AS recorded_upi_branches
+FROM warehouse.dim_company c LEFT JOIN banks b USING(pincode) WHERE c.is_current
+ORDER BY recorded_branches DESC,c.cin LIMIT 10;
 
--- Query 3: Cross-source State + GSTIN + MCA + Branch summary
-SELECT
-    s.gst_state_code,
-    s.state_name,
-    COUNT(DISTINCT g.gstin) AS validated_gstins,
-    COUNT(DISTINCT c.cin) AS mca_companies,
-    COUNT(DISTINCT b.ifsc) AS bank_branches
-FROM warehouse.dim_state s
-LEFT JOIN warehouse.fact_gst_registration g
-    ON s.gst_state_code = g.gst_state_code
-LEFT JOIN warehouse.dim_company c
-    ON s.gst_state_code = c.gst_state_code AND c.is_current = TRUE
-LEFT JOIN warehouse.dim_bank_branch b
-    ON s.gst_state_code = b.gst_state_code
-GROUP BY s.gst_state_code, s.state_name
-HAVING COUNT(DISTINCT g.gstin) > 0 OR COUNT(DISTINCT c.cin) > 0
-ORDER BY validated_gstins DESC, mca_companies DESC;
+-- Reported GSTINs grouped by state only; this is source evidence, not taxpayer verification.
+SELECT s.state_name,g.gstin_status,count(*) AS reported_gstins,count(*) FILTER(WHERE g.checksum_valid) AS structurally_valid_checksums
+FROM warehouse.dim_gstin g LEFT JOIN warehouse.dim_state s USING(gst_state_code)
+WHERE g.source='gleif_lei_official' GROUP BY ALL ORDER BY reported_gstins DESC;
 
--- Query 4: Official GLEIF LEI entities joined with RBI bank branches by pincode (and MCA CIN where present)
-SELECT
-    l.lei,
-    l.legal_name,
-    l.registered_as AS mca_cin_or_llpin,
-    l.entity_status,
-    l.city,
-    l.pincode,
-    COUNT(b.ifsc) AS branches_in_pincode,
-    c.company_status AS mca_status_if_loaded
-FROM warehouse.dim_lei l
-LEFT JOIN warehouse.dim_bank_branch b
-    ON l.pincode = b.pincode
-LEFT JOIN warehouse.dim_company c
-    ON l.registered_as = c.cin AND c.is_current = TRUE
-GROUP BY
-    l.lei, l.legal_name, l.registered_as, l.entity_status,
-    l.city, l.pincode, c.company_status
-ORDER BY branches_in_pincode DESC, l.lei
-LIMIT 10;
+-- LEI-to-pincode density; approximate district-derived branch counts remain separate.
+SELECT * FROM warehouse.v_lei_bank_pincode ORDER BY recorded_branch_count DESC,lei LIMIT 10;
+SELECT * FROM warehouse.v_bank_pincode_provenance ORDER BY branch_count DESC;
 
--- Query 5: IFSC pincode backfill breakdown (original vs inferred_from_district vs NULL)
-SELECT
-    COALESCE(pincode_source, 'unmatched') AS pincode_source,
-    COUNT(*) AS branch_count,
-    ROUND(COUNT(*) * 100.0 / SUM(COUNT(*)) OVER (), 2) AS pct_of_branches
-FROM warehouse.dim_bank_branch
-GROUP BY COALESCE(pincode_source, 'unmatched')
-ORDER BY branch_count DESC;
+-- Final report metrics; full_linkage_metrics.sql contains the complete reproducible report queries.
+SELECT * FROM warehouse.v_resolution_funnel ORDER BY identifier_type;
+SELECT * FROM warehouse.v_link_quality_distribution ORDER BY identifier_type,mca_source_type,link_quality;
+SELECT * FROM warehouse.v_linked_entity_breakdown ORDER BY registry_type,dimension,registry_ids DESC;
+SELECT * FROM warehouse.v_cin_candidate_classification ORDER BY score DESC,reported_cin LIMIT 30;
+SELECT * FROM warehouse.v_mca_source_disagreements ORDER BY cin;
+SELECT * FROM warehouse.v_exact_agreement_rates ORDER BY identifier_type,mca_source_type;
+SELECT * FROM warehouse.v_disagreement_patterns LIMIT 20;
+SELECT * FROM warehouse.pan_conflict_detail ORDER BY registry_id,authority_id,source_field;
+SELECT * FROM warehouse.bridge_entity_pan_gstin ORDER BY registry_id,gstin LIMIT 30;
+SELECT * FROM warehouse.v_level2_coverage ORDER BY relationship_type,advertised_type;

@@ -1,5 +1,7 @@
 """Compare unmatched GLEIF CINs with every normalized name in the pinned registry."""
 from pathlib import Path
+import json
+import pandas as pd
 
 
 def review_candidates(con, base: Path):
@@ -35,3 +37,16 @@ def review_candidates(con, base: Path):
         SELECT reported_cin, arg_max(classification,score) AS classification, max(score) AS score,
                count(DISTINCT candidate_cin) AS candidate_count
         FROM warehouse.cin_candidate_review GROUP BY reported_cin''')
+
+    prior_paths = sorted(path for path in (base/'data/raw/mca_cin_alias_review').rglob('candidates*.json')
+                         if not path.name.endswith('.meta.json'))
+    if prior_paths:
+        legacy = json.loads(prior_paths[-1].read_text())
+        pairs = pd.DataFrame([(r['gleif_cin'],r['candidate_mca_cin']) for r in legacy['records']],
+                              columns=['reported_cin','candidate_cin']).drop_duplicates()
+        con.register('prior_candidates_frame',pairs)
+        con.execute('''CREATE OR REPLACE TABLE warehouse.cin_prior_candidate_audit AS
+          SELECT count(*) AS previous_pairs,count(*) FILTER(WHERE EXISTS (
+              SELECT 1 FROM warehouse.cin_candidate_review c WHERE c.reported_cin=p.reported_cin AND c.candidate_cin=p.candidate_cin
+          )) AS retained_pairs FROM prior_candidates_frame p''')
+        con.unregister('prior_candidates_frame')

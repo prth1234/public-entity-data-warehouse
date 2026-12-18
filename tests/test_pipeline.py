@@ -210,6 +210,9 @@ def test_warehouse_idempotency(tmp_path: Path) -> None:
     expected_counts = dict(res1["warehouse_counts"])
     expected_counts["dim_hsn_sac"] += 1
     assert res2["warehouse_counts"] == expected_counts
+    expected_tables = dict(res1["all_table_counts"])
+    expected_tables["warehouse.dim_hsn_sac"] += 1
+    assert res2["all_table_counts"] == expected_tables
     assert res2["warehouse_counts"]["dim_bank_branch"] >= 180000
     assert res2["warehouse_counts"]["dim_company"] >= 30
     assert res2["warehouse_counts"]["dim_pincode"] >= 19000
@@ -227,6 +230,26 @@ def test_warehouse_idempotency(tmp_path: Path) -> None:
             SELECT count(*) FROM warehouse.bridge_lei_identifier
             WHERE extraction_method = 'gstin_pan_segment' AND gstin_checksum_valid IS DISTINCT FROM TRUE
         """).fetchone() == (0,)
+
+        # All new physical tables are covered by the repeat cardinality check above.
+        assert con.execute("""SELECT sum(lei_records)=sum(resolved_leis+unresolved_leis) FROM warehouse.v_resolution_funnel""").fetchone()[0]
+        assert con.execute("""SELECT sum(gap_delta)=(SELECT sum(lei_records-distinct_ids) FROM warehouse.v_resolution_funnel)
+            FROM warehouse.registry_gap_reason""").fetchone() == (True,)
+        assert con.execute("SELECT count(*) FROM warehouse.v_lei_check_digit WHERE registration_authority_id='RA000394' AND NOT checksum_valid").fetchone() == (0,)
+        assert con.execute("SELECT count(*) FROM warehouse.dim_company WHERE entity_key IS NULL OR source_type NOT IN ('direct_official','bulk_copy')").fetchone() == (0,)
+        assert con.execute("SELECT count(*) FROM warehouse.dim_llp WHERE entity_key IS NULL OR source_type<>'direct_official'").fetchone() == (0,)
+        assert con.execute("SELECT count(*) FROM warehouse.bridge_entity_pan_gstin WHERE entity_key IS NULL OR gstin_status<>'reported_not_verified' OR (pan_conflict AND tax_link_quality='high')").fetchone() == (0,)
+        assert con.execute("SELECT count(*) FROM warehouse.v_exact_link_agreement WHERE pan_conflict AND link_quality='high'").fetchone() == (0,)
+        assert con.execute("SELECT count(*) FROM warehouse.gstin_integrity WHERE gstin_status<>'reported_not_verified' OR (checksum_valid AND NOT structure_valid)").fetchone() == (0,)
+        assert con.execute("SELECT count(*) FROM warehouse.dim_gstin WHERE gstin_status<>'reported_not_verified'").fetchone() == (0,)
+        assert con.execute("""SELECT count(*) FROM warehouse.bridge_lei_mca_direct_exact d JOIN warehouse.bridge_lei_mca_bulk_exact b
+            USING(lei,identifier_type,identifier_value)""").fetchone() == (0,)
+        assert con.execute("""SELECT count(*) FROM warehouse.cin_candidate_review c JOIN warehouse.v_mca_exact_links e
+            ON c.reported_cin=e.identifier_value AND e.identifier_type='CIN'""").fetchone() == (0,)
+        assert con.execute("SELECT count(*) FROM warehouse.gleif_partition_gap_check WHERE api_record_count<>0").fetchone() == (0,)
+        assert con.execute("SELECT count(*) FROM warehouse.lei_relationship WHERE (parent_lei IS NULL)=(exception_reason IS NULL)").fetchone() == (0,)
+        assert con.execute("SELECT count(*) FROM warehouse.v_linked_entity_breakdown WHERE population_caveat IS NULL").fetchone() == (0,)
+        assert con.execute("SELECT count(*) FROM warehouse.v_bank_pincode_provenance WHERE pincode_source='inferred_from_district' AND district_inferred IS DISTINCT FROM true").fetchone() == (0,)
 
 
 def test_mca_exact_rejects_unfiltered_responses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

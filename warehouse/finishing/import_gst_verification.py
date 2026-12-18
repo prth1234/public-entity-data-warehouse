@@ -9,12 +9,19 @@ import duckdb
 from src.validate.validators import validate_gstin_checksum
 
 
-def import_verified_export(con, path: Path):
-    """Required export fields document issuer identity and the actual lookup event."""
+def ensure_vendor_schema(con):
     con.execute('''CREATE TABLE IF NOT EXISTS warehouse.vendor_gstin_lookup (
       gstin VARCHAR, provider VARCHAR, response_id VARCHAR, taxpayer_status VARCHAR, queried_at TIMESTAMPTZ,
       source_url VARCHAR, authority VARCHAR, evidence_artifact VARCHAR,
       PRIMARY KEY(gstin,provider,response_id))''')
+    con.execute('''CREATE OR REPLACE VIEW warehouse.v_vendor_gstin_latest AS
+      SELECT *, 'live_authoritative_lookup' AS gstin_status FROM warehouse.vendor_gstin_lookup
+      QUALIFY row_number() OVER(PARTITION BY gstin ORDER BY queried_at DESC, provider, response_id)=1''')
+
+
+def import_verified_export(con, path: Path):
+    """Required export fields document issuer identity and the actual lookup event."""
+    ensure_vendor_schema(con)
     for line in path.read_text().splitlines():
         if not line.strip():
             continue
@@ -29,9 +36,7 @@ def import_verified_export(con, path: Path):
         if not con.execute("SELECT 1 FROM warehouse.dim_gstin WHERE gstin=? AND source<>'gstin_validator_fixture'",[row['gstin']]).fetchall():
             raise ValueError('GSTIN is absent from the reported business inventory')
         con.execute('INSERT OR IGNORE INTO warehouse.vendor_gstin_lookup VALUES (?,?,?,?,?,?,?,?)',[*fields,str(path)])
-    con.execute('''CREATE OR REPLACE VIEW warehouse.v_vendor_gstin_latest AS
-      SELECT *, 'live_authoritative_lookup' AS gstin_status FROM warehouse.vendor_gstin_lookup
-      QUALIFY row_number() OVER(PARTITION BY gstin ORDER BY queried_at DESC, provider, response_id)=1''')
+
 
 
 if __name__=='__main__':

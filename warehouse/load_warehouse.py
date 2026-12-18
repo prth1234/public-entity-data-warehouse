@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -159,7 +158,9 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
         scd_insert_count = apply_company_scd(con)
 
         # Facts
-        snapshot_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        # Tie repeated materializations to source snapshots instead of the wall clock.
+        snapshot_date = str(mca_df["ingested_at"].max())[:10]
+        gst_fixture_snapshot_date = gst_dir.name
         con.execute(
             f"""
             INSERT OR REPLACE INTO warehouse.fact_company_status_snapshot BY NAME
@@ -175,7 +176,7 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
             INSERT OR REPLACE INTO warehouse.fact_gst_registration BY NAME
             SELECT
                 gstin, gst_state_code, pan_segment, registration_status, checksum_valid,
-                '{snapshot_date}' AS snapshot_date,
+                '{gst_fixture_snapshot_date}' AS snapshot_date,
                 source, ingested_at, source_version
             FROM stg_gstin_df
             """
@@ -183,20 +184,16 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
 
         refresh_finishing(con, base_dir)
 
-        counts = {
-            "dim_state": con.execute("SELECT COUNT(*) FROM warehouse.dim_state").fetchone()[0],
-            "dim_bank_branch": con.execute("SELECT COUNT(*) FROM warehouse.dim_bank_branch").fetchone()[0],
-            "dim_company": con.execute("SELECT COUNT(*) FROM warehouse.dim_company").fetchone()[0],
-            "dim_llp": con.execute("SELECT COUNT(*) FROM warehouse.dim_llp").fetchone()[0],
-            "dim_gstin": con.execute("SELECT COUNT(*) FROM warehouse.dim_gstin").fetchone()[0],
-            "dim_hsn_sac": con.execute("SELECT COUNT(*) FROM warehouse.dim_hsn_sac").fetchone()[0],
-            "dim_lei": con.execute("SELECT COUNT(*) FROM warehouse.dim_lei").fetchone()[0],
-            "bridge_lei_identifier": con.execute("SELECT COUNT(*) FROM warehouse.bridge_lei_identifier").fetchone()[0],
-            "bridge_lei_registry_reference": con.execute("SELECT COUNT(*) FROM warehouse.bridge_lei_registry_reference").fetchone()[0],
-            "dim_pincode": con.execute("SELECT COUNT(*) FROM warehouse.dim_pincode").fetchone()[0],
-            "fact_company_status_snapshot": con.execute("SELECT COUNT(*) FROM warehouse.fact_company_status_snapshot").fetchone()[0],
-            "fact_gst_registration": con.execute("SELECT COUNT(*) FROM warehouse.fact_gst_registration").fetchone()[0],
+        # Compare all persisted warehouse and staging table cardinalities on repeat loads.
+        tables = con.execute("""SELECT table_schema,table_name FROM information_schema.tables
+            WHERE table_schema IN ('warehouse','raw_staging') AND table_type='BASE TABLE'
+            ORDER BY table_schema,table_name""").fetchall()
+        all_table_counts = {
+            f"{schema}.{name}": con.execute(f'SELECT count(*) FROM "{schema}"."{name}"').fetchone()[0]
+            for schema,name in tables
         }
+        counts = {name.removeprefix("warehouse."): count for name,count in all_table_counts.items()
+                  if name.startswith("warehouse.")}
         con.commit()
 
     return {
@@ -210,6 +207,7 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
             "gleif_lei": lei_metrics,
         },
         "warehouse_counts": counts,
+        "all_table_counts": all_table_counts,
         "scd_inserts_this_run": scd_insert_count,
     }
 

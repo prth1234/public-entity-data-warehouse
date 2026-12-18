@@ -20,12 +20,16 @@ def ensure_history(con):
     con.execute("UPDATE warehouse.dim_company SET source_type=CASE WHEN source='mca_company_datagovin' THEN 'direct_official' ELSE 'bulk_copy' END WHERE source_type IS NULL")
     con.execute('''CREATE TABLE IF NOT EXISTS warehouse.cin_history (
         entity_key VARCHAR NOT NULL, cin VARCHAR PRIMARY KEY, valid_from VARCHAR NOT NULL,
-        valid_to VARCHAR, evidence_source VARCHAR NOT NULL, confidence VARCHAR NOT NULL)''')
+        valid_to VARCHAR, evidence_source VARCHAR NOT NULL, confidence VARCHAR NOT NULL, source_type VARCHAR)''')
+    con.execute("ALTER TABLE warehouse.cin_history ADD COLUMN IF NOT EXISTS source_type VARCHAR")
     # Migrate old hashes only once, without manufacturing changed business versions.
     con.execute(f"UPDATE warehouse.dim_company SET entity_key=sha256('MCA:CIN:'||cin), record_hash={hash_expression()} WHERE entity_key IS NULL")
     con.execute('''INSERT OR IGNORE INTO warehouse.cin_history
-        SELECT entity_key, cin, min(valid_from), NULL, 'existing_mca_identifier', 'exact_identifier'
+        SELECT entity_key, cin, min(valid_from), NULL, min_by(source,valid_from), 'exact_identifier', min_by(source_type,valid_from)
         FROM warehouse.dim_company GROUP BY entity_key, cin''')
+    con.execute('''UPDATE warehouse.cin_history h SET source_type=c.source_type, evidence_source=c.source
+        FROM (SELECT cin,min_by(source_type,valid_from) AS source_type,min_by(source,valid_from) AS source FROM warehouse.dim_company GROUP BY cin) c
+        WHERE h.cin=c.cin AND h.source_type IS NULL''')
 
 
 def approve_cin_change(con, old_cin, new_cin, evidence_source, effective_at):
@@ -37,7 +41,7 @@ def approve_cin_change(con, old_cin, new_cin, evidence_source, effective_at):
     if existing is None or con.execute('SELECT 1 FROM warehouse.cin_history WHERE cin=?', [new_cin]).fetchone():
         raise ValueError('Old CIN must be current and new CIN must be unassigned')
     con.execute('UPDATE warehouse.cin_history SET valid_to=? WHERE cin=?', [effective_at, old_cin])
-    con.execute("INSERT INTO warehouse.cin_history VALUES (?, ?, ?, NULL, ?, 'authoritative_change')", [existing[0], new_cin, effective_at, evidence_source])
+    con.execute("INSERT INTO warehouse.cin_history VALUES (?, ?, ?, NULL, ?, 'authoritative_change', 'direct_official')", [existing[0], new_cin, effective_at, evidence_source])
 
 
 def apply_company_scd(con, staging='stg_mca_df', now=None):
@@ -48,7 +52,7 @@ def apply_company_scd(con, staging='stg_mca_df', now=None):
     projection = ', '.join(f'cast({column} AS {types[column]}) AS {column}' for column in columns)
     con.execute(f'CREATE OR REPLACE TEMP TABLE company_input AS SELECT {projection} FROM {staging}')
     con.execute('''INSERT OR IGNORE INTO warehouse.cin_history
-        SELECT sha256('MCA:CIN:'||cin), cin, ingested_at, NULL, source, 'exact_identifier'
+        SELECT sha256('MCA:CIN:'||cin), cin, ingested_at, NULL, source, 'exact_identifier', source_type
         FROM company_input''')
     con.execute(f'''CREATE OR REPLACE TEMP TABLE company_changes AS
         SELECT i.*, h.entity_key, {hash_expression('i.')} AS record_hash,

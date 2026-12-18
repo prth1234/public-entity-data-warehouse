@@ -6,6 +6,7 @@ from warehouse.finishing.company_history import ensure_history
 from warehouse.finishing.completeness import verify_landing
 from warehouse.finishing.gleif_details import load_details
 from warehouse.finishing.gleif_level2 import load_level2_cache
+from warehouse.finishing.import_gst_verification import ensure_vendor_schema
 from warehouse.finishing.llp_evidence import refresh_lookup_evidence
 from warehouse.finishing.provenance import compare
 
@@ -30,6 +31,7 @@ def refresh_finishing(con, base: Path):
     load_level2_cache(con,base)
     verify_landing(con,base)
     execute('07_gleif_completeness.sql')
+    ensure_vendor_schema(con)
     if (directory/'09_analytics.sql').exists():
         execute('09_analytics.sql')
 

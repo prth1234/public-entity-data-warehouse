@@ -22,6 +22,12 @@ def reconcile(base: Path) -> dict:
         for a, b in [('later','early'), ('early','later')]:
             result[f'{a}_minus_{b}_{kind}'] = con.execute(
                 f'SELECT count(*) FROM (SELECT * FROM {a}_{kind} EXCEPT SELECT * FROM {b}_{kind})').fetchone()[0]
+    result['removed_primary_cins'] = [row[0] for row in con.execute('SELECT * FROM early_ids EXCEPT SELECT * FROM later_ids').fetchall()]
+    result['removed_exact_matches'] = [row[0] for row in con.execute('SELECT * FROM early_matches EXCEPT SELECT * FROM later_matches').fetchall()]
+    result['changed_primary_references'] = con.execute('''SELECT a.lei,a.registered_as,b.registered_as
+        FROM early.warehouse.dim_lei a JOIN later.warehouse.dim_lei b USING(lei)
+        WHERE a.registered_as IN (SELECT * FROM early_ids EXCEPT SELECT * FROM later_ids)
+        AND a.registered_as IS DISTINCT FROM b.registered_as''').fetchall()
     result['later_matched_lei_count'] = con.execute('''SELECT count(DISTINCT l.lei)
         FROM later.warehouse.dim_lei l JOIN later.warehouse.dim_company d
         ON d.cin=l.registered_as AND d.is_current''').fetchone()[0]

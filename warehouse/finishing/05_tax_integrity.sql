@@ -82,3 +82,15 @@ SELECT gstin, min(gst_state_code) AS gst_state_code, min(embedded_pan) AS pan_se
        'reported_not_verified' AS gstin_status
 FROM warehouse.gstin_integrity g JOIN warehouse.dim_lei l USING(lei)
 WHERE structure_valid GROUP BY gstin;
+ALTER TABLE warehouse.bridge_lei_registry_reference ADD COLUMN IF NOT EXISTS gstin_status VARCHAR;
+ALTER TABLE warehouse.bridge_lei_identifier ADD COLUMN IF NOT EXISTS gstin_status VARCHAR;
+UPDATE warehouse.bridge_lei_registry_reference SET gstin_status='reported_not_verified'
+WHERE authority_id='RA000754' AND gstin_status IS NULL;
+UPDATE warehouse.bridge_lei_identifier SET gstin_status='reported_not_verified'
+WHERE identifier_type='GSTIN' AND gstin_status IS NULL;
+-- Staging retains the same provenance label for GST references and fixture rows.
+ALTER TABLE raw_staging.stg_gstin ADD COLUMN IF NOT EXISTS gstin_status VARCHAR DEFAULT 'reported_not_verified';
+ALTER TABLE raw_staging.stg_lei_identifier ADD COLUMN IF NOT EXISTS gstin_status VARCHAR;
+ALTER TABLE raw_staging.stg_lei_registry_reference ADD COLUMN IF NOT EXISTS gstin_status VARCHAR;
+UPDATE raw_staging.stg_lei_identifier SET gstin_status='reported_not_verified' WHERE identifier_type='GSTIN' AND gstin_status IS NULL;
+UPDATE raw_staging.stg_lei_registry_reference SET gstin_status='reported_not_verified' WHERE authority_id='RA000754' AND gstin_status IS NULL;

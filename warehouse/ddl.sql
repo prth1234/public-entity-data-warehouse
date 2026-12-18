@@ -196,7 +196,8 @@ WITH registry_ids AS (
       AND (identifier_type IN ('PAN', 'IEC') OR (identifier_type = 'GSTIN' AND gstin_checksum_valid))
 )
 SELECT m.registry_id_type, m.registry_id, m.lei,
-       t.authority_id, t.identifier_type, t.identifier_value, t.pan_value
+       t.authority_id, t.identifier_type, t.identifier_value, t.pan_value,
+       CASE WHEN t.identifier_type='GSTIN' THEN 'reported_not_verified' END AS gstin_status
 FROM unambiguous m JOIN tax_refs t USING (lei)
 WHERE (m.registry_id_type = 'CIN' AND substr(t.pan_value, 4, 1) = 'C')
    OR (m.registry_id_type = 'LLPIN' AND substr(t.pan_value, 4, 1) = 'F');
@@ -205,13 +206,13 @@ WHERE (m.registry_id_type = 'CIN' AND substr(t.pan_value, 4, 1) = 'C')
 CREATE OR REPLACE VIEW warehouse.v_mca_tax_identifier_link AS
 SELECT r.registry_id_type, r.registry_id, c.company_name AS mca_name, c.source AS mca_source,
        r.lei, r.authority_id, r.identifier_type, r.identifier_value, r.pan_value,
-       CASE WHEN c.source='mca_company_datagovin' THEN 'direct_official' ELSE 'bulk_copy' END AS mca_source_type
+       CASE WHEN c.source='mca_company_datagovin' THEN 'direct_official' WHEN c.source='mca_company_datagovin_via_companies_directory' THEN 'bulk_copy' ELSE 'unknown' END AS mca_source_type, r.gstin_status
 FROM warehouse.v_gleif_mca_tax_reference r
 JOIN warehouse.dim_company c ON r.registry_id_type = 'CIN' AND r.registry_id = c.cin AND c.is_current
 UNION ALL
 SELECT r.registry_id_type, r.registry_id, p.llp_name, p.source,
        r.lei, r.authority_id, r.identifier_type, r.identifier_value, r.pan_value,
-       CASE WHEN p.source='mca_company_datagovin' THEN 'direct_official' ELSE 'bulk_copy' END
+       CASE WHEN p.source='mca_company_datagovin' THEN 'direct_official' WHEN p.source='mca_company_datagovin_via_companies_directory' THEN 'bulk_copy' ELSE 'unknown' END, r.gstin_status
 FROM warehouse.v_gleif_mca_tax_reference r
 JOIN warehouse.dim_llp p ON r.registry_id_type = 'LLPIN' AND r.registry_id = p.llpin;
 

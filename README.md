@@ -10,10 +10,12 @@ Compliance-first, end-to-end data sourcing and warehousing pipeline built on **p
   <img src="docs/assets/pipeline.svg" alt="Four-stage data pipeline: Discovery, Compliance, Ingestion, DuckDB Warehouse" width="100%" />
 </div>
 
-## Verified data sources
+## Data sources and provenance
+
+The source diagram summarizes the original November intake. The current source counts follow it.
 
 <div align="center">
-  <img src="docs/assets/sources.svg" alt="Verified open data sources and record counts" width="100%" />
+  <img src="docs/assets/sources.svg" alt="Original source inventory" width="100%" />
 </div>
 
 <details>
@@ -22,8 +24,8 @@ Compliance-first, end-to-end data sourcing and warehousing pipeline built on **p
 <br/>
 
 1. **RBI IFSC / Bank Branch Master** (`razorpay/ifsc` `v2.0.62`, MIT License — **183,214** branches)
-2. **MCA Company Master Data** (`api.data.gov.in` Resource `4dbe5667-7b6b-41d7-82af-211562424d9a`, GODL License — **8,408** CINs)
-3. **GLEIF LEI** (`api.gleif.org`, CC0 — **10,000** Indian LEIs)
+2. **MCA Company Master Data** (`api.data.gov.in` Resource `4dbe5667-7b6b-41d7-82af-211562424d9a`, GODL License — **178,197** current company records across direct and bulk sources, plus **2,009** LLP records)
+3. **GLEIF LEI** (`api.gleif.org`, CC0 — **204,690** Indian LEIs, including **198,462** MCA-authority LEIs)
 4. **India Post Pincode Master** (MIT mirror — **19,300** unique pincodes)
 5. **GST HSN/SAC Master &amp; GSTIN Mod-36 Validator** (CBIC MIT/Apache-2.0 mirrors + structural/checksum parser)
 
@@ -62,6 +64,27 @@ export DATA_GOV_IN_API_KEY="your_free_datagovin_key"  # optional; defaults to pu
 .venv/bin/pytest -v
 ```
 
+## Final linkage warehouse
+
+The [completion report](docs/runs/2026-12-18_final.md) gives the reconciled counts, agreement checks, observed vs inferred evidence, blocked source access, and reproduction SQL. Use the [data dictionary](docs/data_dictionary.md), [Mermaid ER diagram](docs/er_diagram.md), [source provenance](docs/mca_provenance.md), and [blocked items](docs/blocked_items.md).
+
+**Latest observed linkage (2026-12-18)**
+
+- 170,807 of 175,234 distinct source CINs join the loaded MCA master by exact identifier.
+- 455 of 23,094 distinct LLPINs join the official LLP master, including 55 additional exact public-API recoveries in the finishing run.
+- The source-reported four-identifier crosswalk contains 30,838 distinct MCA registry IDs, with 30,824 free of observed PAN conflicts and 1,761 corroborated by a separate GLEIF Income Tax PAN reference.
+- Source copies, direct official records, inferred CIN candidates, and live vendor evidence are separately identifiable. GSTINs remain source-reported. The bank postal-code metrics keep district-derived estimates separate.
+
+The normal load refreshes the typed enrichment data, history, source and agreement audits, candidate review and final analytical views using the existing local landings and checkpoint cache. Run from the project root with the existing virtual environment:
+
+```bash
+.venv/bin/python -m warehouse.load_warehouse
+.venv/bin/python -m warehouse.finishing.catalog_docs
+.venv/bin/pytest -q
+```
+
+The immutable finishing inputs are `data/raw` plus the local `warehouse/lookup_cache/` checkpoints. Run the exact metrics in `warehouse/full_linkage_metrics.sql` and sample queries in `warehouse/sample_queries.sql`. The GLEIF population reflects LEI holders, which skew toward larger and finance-active entities. Use the counts as coverage for that cohort.
+
 ## Exact CIN enrichment
 
 To land additional GLEIF records under the Indian MCA registry authority, run
@@ -88,7 +111,7 @@ per LEI. The MCA mirror can be scanned locally for those registry IDs using
 `src.ingest.mca_exact --registry-export`; the full mirror need not be loaded
 into the warehouse.
 
-After the warehouse load, run `.venv/bin/python -m src.ingest.mca_exact` to query the MCA OGD resource for CIN-shaped GLEIF references missing from the current company dimension. The command records successful responses, including exact misses, and can resume after an API limit. Set `DATA_GOV_IN_API_KEY` for a registered API key. Load the warehouse again to apply the saved results.
+For a new ingestion cycle, after the warehouse load, run `.venv/bin/python -m src.ingest.mca_exact` to query the MCA OGD resource for CIN-shaped GLEIF references missing from the current company dimension. The command records successful responses, including exact misses, and can resume after an API limit. Set `DATA_GOV_IN_API_KEY` for a registered API key. Load the warehouse again to apply the saved results.
 
 The same command accepts `--registry-export PATH` for the [pinned Companies.Directory export of MCA OGD data](https://huggingface.co/datasets/companies-directory/india-companies-official/tree/ccc0be439c3dd2631babe4a25efdd6c86833aebb). The export is a Companies.Directory CC BY 4.0 compilation of MCA data published through OGD under GODL India. Only rows with exact candidate CINs are landed. Direct MCA records take precedence over the compilation. The mirror supplies name, status, and state, and unavailable fields remain null.
 
@@ -121,3 +144,6 @@ run `.venv/bin/python -m src.ingest.mca_alias_review --registry-export PATH`.
 Its output is stored as a separate candidate inventory and excluded from
 exact joins. The measured full run is documented in
 [the run report](docs/runs/2026-12-18_full_gleif_mca.md).
+
+
+For the immutable finishing workflow, use `.venv/bin/python -m warehouse.finishing.mca_lookup --kind LLPIN --limit 50` and `.venv/bin/python -m warehouse.finishing.gleif_level2 --relationships 40 --exceptions 20` only when source access is permitted. Both checkpoint outside `data/raw`. The regular warehouse loader applies saved MCA records and refreshes all audits. `warehouse.finishing.run` refreshes derived tables without fetching new records. See the [blocked-items register](docs/blocked_items.md) for authorized bulk and vendor completion routes.
