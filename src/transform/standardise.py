@@ -378,8 +378,17 @@ def transform_mca_entities(
         "llpin", "llp_name", "llp_status", "roc_code", "registration_date", "registered_address",
         "state_name", "pincode", "source", "ingested_at", "source_version",
     ]
-    out_df = pd.DataFrame(company_rows, columns=company_columns).drop_duplicates("cin", ignore_index=True)
-    llp_df = pd.DataFrame(llp_rows, columns=llp_columns).drop_duplicates("llpin", ignore_index=True)
+    def prefer_official(rows, columns, key):
+        frame = pd.DataFrame(rows, columns=columns)
+        frame["source_type"] = frame["source"].map({
+            "mca_company_datagovin": "direct_official",
+            "mca_company_datagovin_via_companies_directory": "bulk_copy",
+        })
+        return (frame.sort_values(["source_type", "ingested_at"], ascending=[False, False], kind="stable")
+                .drop_duplicates(key, ignore_index=True))
+
+    out_df = prefer_official(company_rows, company_columns, "cin")
+    llp_df = prefer_official(llp_rows, llp_columns, "llpin")
 
     metrics = {
         "source": "mca_company",

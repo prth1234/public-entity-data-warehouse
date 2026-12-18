@@ -85,6 +85,8 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
         con.execute(ddl_sql)
         # Ensure schema evolution on existing DuckDB file
         con.execute("ALTER TABLE warehouse.dim_bank_branch ADD COLUMN IF NOT EXISTS pincode_source VARCHAR")
+        for table in ("dim_company", "dim_llp", "fact_company_status_snapshot"):
+            con.execute(f"ALTER TABLE warehouse.{table} ADD COLUMN IF NOT EXISTS source_type VARCHAR")
 
         # Register staging frames
         con.register("stg_state_df", state_df)
@@ -205,6 +207,7 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
                 "valid_to": "9999-12-31T23:59:59+00:00",
                 "is_current": True,
                 "source": row["source"],
+                "source_type": row["source_type"],
                 "ingested_at": row["ingested_at"],
                 "source_version": row["source_version"],
             })
@@ -218,17 +221,17 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
         if scd_inserts:
             scd_df = pd.DataFrame(scd_inserts)
             con.register("scd_df", scd_df)
-            con.execute("INSERT INTO warehouse.dim_company SELECT * FROM scd_df")
+            con.execute("INSERT INTO warehouse.dim_company BY NAME SELECT * FROM scd_df")
 
         # Facts
         snapshot_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         con.execute(
             f"""
-            INSERT OR REPLACE INTO warehouse.fact_company_status_snapshot
+            INSERT OR REPLACE INTO warehouse.fact_company_status_snapshot BY NAME
             SELECT
                 '{snapshot_date}' AS snapshot_date,
                 cin, gst_state_code, company_status, authorized_capital, paidup_capital,
-                source, ingested_at, source_version
+                source, ingested_at, source_version, source_type
             FROM stg_mca_df
             """
         )
