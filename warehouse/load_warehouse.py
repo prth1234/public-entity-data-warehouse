@@ -50,6 +50,8 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
     mca_dir = latest_raw_date_dir(base_dir, "mca_company")
     gst_dir = latest_raw_date_dir(base_dir, "gst_masters")
     gleif_dir = latest_raw_date_dir(base_dir, "gleif_lei")
+    gleif_mca_root = base_dir / "data" / "raw" / "gleif_lei_mca"
+    gleif_mca_dirs = tuple(sorted(directory for directory in gleif_mca_root.glob("*") if directory.is_dir()))
     pincode_dir = latest_raw_date_dir(base_dir, "india_post_pincode")
     exact_root = base_dir / "data" / "raw" / "mca_company_exact"
     exact_dirs = tuple(sorted(directory for directory in exact_root.glob("*") if directory.is_dir()))
@@ -62,7 +64,7 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
     ifsc_df, backfill_stats = backfill_branch_pincodes(ifsc_df, pincode_df)
     mca_df, llp_df, mca_metrics = transform_mca_entities(mca_dir, exact_dirs, mirror_dirs)
     hsn_df, hsn_metrics = transform_gst_hsn_sac(gst_dir)
-    lei_df, lei_metrics = transform_gleif_lei(gleif_dir)
+    lei_df, lei_metrics = transform_gleif_lei(gleif_dir, gleif_mca_dirs)
     lei_identifier_df = build_gleif_identifier_bridge(lei_df)
     gstin_df = build_validated_gstin_fixture_df()
 

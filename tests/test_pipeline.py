@@ -13,7 +13,7 @@ import pytest
 from src.ingest import mca_exact
 from src.ingest.raw_landing import write_raw_payload
 from src.transform.pincode import backfill_branch_pincodes, transform_pincode_directory
-from src.transform.standardise import extract_pincode, normalise_state
+from src.transform.standardise import extract_pincode, normalise_state, transform_gleif_lei
 import pandas as pd
 from src.validate.schema_drift import check_schema_drift
 from src.validate.validators import (
@@ -103,6 +103,38 @@ def test_raw_landing_writer(tmp_path: Path) -> None:
     assert meta["checksum_sha256"] == hashlib.sha256(payload).hexdigest()
     assert meta["http_status"] == 200
     assert meta["source_version"] == "v1"
+
+
+def test_gleif_mca_supplement_preserves_base_records(tmp_path: Path) -> None:
+    def record(lei: str, name: str) -> dict:
+        return {
+            "id": lei,
+            "attributes": {"entity": {
+                "legalName": {"name": name},
+                "registeredAt": {"id": "RA000394"},
+                "legalAddress": {"country": "IN"},
+            }},
+        }
+
+    first, second = "FIRST", "SECOND"
+    baseline, _ = write_raw_payload(
+        base_dir=tmp_path, source="gleif_lei", date_str="2026-11-18",
+        filename="gleif_in_page_0001.json",
+        payload=json.dumps({"data": [record(first, "Original"), record(second, "Preserved")]}).encode(),
+        source_url="https://example.org", http_status=200, source_version="base",
+    )
+    supplemental, _ = write_raw_payload(
+        base_dir=tmp_path, source="gleif_lei_mca", date_str="2026-12-18",
+        filename="gleif_in_page_0001.json",
+        payload=json.dumps({"data": [record(first, "Updated")]}).encode(),
+        source_url="https://example.org", http_status=200, source_version="targeted",
+    )
+    rows, metrics = transform_gleif_lei(baseline.parent, (supplemental.parent,))
+    by_lei = rows.set_index("lei")
+    assert by_lei.loc[first, "legal_name"] == "Updated"
+    assert by_lei.loc[first, "source_version"] == "targeted"
+    assert by_lei.loc[second, "legal_name"] == "Preserved"
+    assert metrics["duplicates_dropped"] == 1
 
 
 def test_warehouse_idempotency(tmp_path: Path) -> None:

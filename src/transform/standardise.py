@@ -452,22 +452,25 @@ def build_validated_gstin_fixture_df() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def transform_gleif_lei(raw_dir: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
+def transform_gleif_lei(
+    raw_dir: Path, additional_dirs: tuple[Path, ...] = ()
+) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Clean and standardise Indian LEI records from official GLEIF API JSON."""
-    records: list[dict[str, Any]] = []
-    meta_latest: dict[str, Any] = {}
-    for page_file in sorted(raw_dir.glob("gleif_in_page_*.json")):
-        payload = json.loads(page_file.read_text(encoding="utf-8"))
-        meta_file = raw_dir / f"{page_file.name}.meta.json"
-        if meta_file.exists():
-            meta_latest = json.loads(meta_file.read_text(encoding="utf-8"))
-        records.extend(payload.get("data", []))
+    records: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for directory in (raw_dir, *additional_dirs):
+        for page_file in sorted(directory.glob("gleif_in_page_*.json")):
+            if page_file.name.endswith(".meta.json"):
+                continue
+            payload = json.loads(page_file.read_text(encoding="utf-8"))
+            meta_file = directory / f"{page_file.name}.meta.json"
+            metadata = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else {}
+            records.extend((record, metadata) for record in payload.get("data", []))
 
     if not records:
         raise ValueError(f"No GLEIF records found in {raw_dir}")
 
     rows: list[dict[str, Any]] = []
-    for rec in records:
+    for rec, metadata in records:
         attrs = rec.get("attributes", {})
         ent = attrs.get("entity", {})
         addr = ent.get("legalAddress") or {}
@@ -485,14 +488,14 @@ def transform_gleif_lei(raw_dir: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
             "country": normalise_text(addr.get("country")),
             "pincode": pin,
             "source": "gleif_lei_official",
-            "ingested_at": meta_latest.get("fetched_at", datetime.now(timezone.utc).isoformat()),
-            "source_version": str(meta_latest.get("source_version", "gleif-v1")),
+            "ingested_at": metadata.get("fetched_at", datetime.now(timezone.utc).isoformat()),
+            "source_version": str(metadata.get("source_version", "gleif-v1")),
         })
 
     df = pd.DataFrame(rows)
     raw_rows = len(df)
     dup_count = int(df.duplicated(subset=["lei"]).sum())
-    df = df.drop_duplicates(subset=["lei"], keep="first").reset_index(drop=True)
+    df = df.sort_values("ingested_at", kind="stable").drop_duplicates(subset=["lei"], keep="last").reset_index(drop=True)
     metrics = {
         "source": "gleif_lei",
         "raw_rows": raw_rows,

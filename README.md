@@ -33,6 +33,14 @@ export DATA_GOV_IN_API_KEY="your_free_datagovin_key"  # optional; defaults to pu
 
 ## Exact CIN enrichment
 
+To land additional GLEIF records under the Indian MCA registry authority, run
+`.venv/bin/python -m src.ingest.gleif_ingest --registered-at-mca --max-pages 50`.
+For a smaller independently checkpointed slice, add
+`--registration-dates 2020-01-01..2020-12-31`. The loader combines these
+supplemental pages with the main GLEIF dataset and deduplicates on LEI.
+The REST API limits each query to 10,000 results, so choose registration-date
+ranges with fewer records when complete slice coverage is needed.
+
 After the warehouse load, run `.venv/bin/python -m src.ingest.mca_exact` to query the MCA OGD resource for CIN-shaped GLEIF references missing from the current company dimension. The command records successful responses, including exact misses, and can resume after an API limit. Set `DATA_GOV_IN_API_KEY` for a registered API key. Load the warehouse again to apply the saved results.
 
 The same command accepts `--registry-export PATH` for the [pinned Companies.Directory export of MCA OGD data](https://huggingface.co/datasets/companies-directory/india-companies-official/tree/ccc0be439c3dd2631babe4a25efdd6c86833aebb). The export is a Companies.Directory CC BY 4.0 compilation of MCA data published through OGD under GODL India. Only rows with exact candidate CINs are landed. Direct MCA records take precedence over the compilation. The mirror supplies name, status, and state, and unavailable fields remain null.
