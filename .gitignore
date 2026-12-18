@@ -8,3 +8,6 @@ warehouse/zintrl.duckdb.wal
 warehouse/target/
 warehouse/dbt_packages/
 .DS_Store
+
+# Local, checkpointed authoritative lookup responses (outside immutable raw landing)
+warehouse/lookup_cache/

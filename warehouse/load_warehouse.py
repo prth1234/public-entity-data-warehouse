@@ -11,6 +11,7 @@ import duckdb
 import pandas as pd
 
 from warehouse.finishing.company_history import apply_company_scd
+from warehouse.finishing.mca_lookup import saved_records
 
 from src.transform.pincode import backfill_branch_pincodes, transform_pincode_directory
 from src.transform.standardise import (
@@ -59,7 +60,7 @@ def run_warehouse_load(base_dir: Path, db_path: Path | None = None) -> dict[str,
     lei_df, lei_reference_df, lei_metrics = transform_gleif_entities(gleif_dir, gleif_mca_dirs)
     llp_targets = set(lei_reference_df.loc[lei_reference_df["identifier_type"] == "LLPIN", "identifier_value"])
     mca_df, llp_df, mca_metrics = transform_mca_entities(
-        mca_dir, exact_dirs, mirror_dirs, llp_bulk_dirs, llp_targets
+        mca_dir, exact_dirs, mirror_dirs, llp_bulk_dirs, llp_targets, saved_records(base_dir)
     )
     hsn_df, hsn_metrics = transform_gst_hsn_sac(gst_dir)
     lei_identifier_df = build_gleif_identifier_bridge(lei_df)

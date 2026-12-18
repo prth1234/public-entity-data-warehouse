@@ -219,6 +219,7 @@ def transform_mca_entities(
     mirror_dirs: tuple[Path, ...] = (),
     llp_bulk_dirs: tuple[Path, ...] = (),
     llp_targets: set[str] | None = None,
+    lookup_checkpoints: list[dict] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     """Clean MCA companies and LLPs at their respective identifier grains."""
     records: list[dict[str, Any]] = []
@@ -289,6 +290,13 @@ def transform_mca_entities(
                     exact_cins.add(cin)
                     supplemental_records[cin] = record
                     supplemental_metadata[cin] = json.loads(meta_file.read_text(encoding="utf-8"))
+    for checkpoint in lookup_checkpoints or []:
+        for record in checkpoint.get("records", []):
+            identifier = record["CIN"]
+            if identifier != checkpoint["identifier"]:
+                raise ValueError("MCA checkpoint identifier mismatch")
+            supplemental_records[identifier] = record
+            supplemental_metadata[identifier] = checkpoint
     record_metadata = [meta_latest] * len(records)
     records.extend(supplemental_records.values())
     record_metadata.extend(supplemental_metadata[cin] for cin in supplemental_records)
